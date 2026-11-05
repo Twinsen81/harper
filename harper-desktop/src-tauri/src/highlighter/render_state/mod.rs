@@ -265,11 +265,13 @@ impl RenderState {
             let lint = positioned_lint.lint.clone();
             let source_text = positioned_lint.source_text.clone();
             let popup_before = (self.highlighted_lint, self.shown_suggestion);
+            let is_llm_lint = positioned_lint.rule_name == harper_llm::LLM_ORIGIN_TAG;
 
             let (action, rendered) = render_lint_card(
                 ui,
                 layout,
                 &lint,
+                is_llm_lint,
                 &source_text,
                 self.shown_suggestion,
                 tip_layout.as_ref(),
