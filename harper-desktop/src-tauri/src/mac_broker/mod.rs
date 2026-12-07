@@ -3,6 +3,7 @@ mod accessibility_activation;
 mod accessibility_text;
 mod app_catalog;
 mod app_icons;
+mod appearance;
 mod core_foundation_utilities;
 mod focused_target;
 mod focused_window_pid;
@@ -37,6 +38,8 @@ use std::{
 
 use crate::os_broker::{AccessibilityPermissionStatus, AppSearchResult, OsBroker};
 use crate::rect::ActionableLint;
+
+pub use self::appearance::system_theme;
 
 use self::accessibility_activation::{
     ACCESSIBILITY_ACTIVATION_RETRY_INTERVAL, AccessibilityActivationState,

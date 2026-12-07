@@ -7,6 +7,7 @@ use harper_core::linting::{Lint, LintKind, Suggestion};
 
 use super::super::fonts;
 use super::lint_kind_color32;
+use super::palette::PopupPalette;
 use super::popup_layout::{PopupLayout, popup_layout};
 use crate::rect::Rect;
 
@@ -37,25 +38,13 @@ const TIP_TITLE_GAP: f32 = 6.0;
 const TIP_ICON_SIZE: f32 = 14.0;
 const TIP_ICON_GAP: f32 = 6.0;
 const TIP_FONT_SIZE: f32 = 13.0;
-const TIP_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(0xf6, 0xf8, 0xfa);
-
-const POPUP_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(0xff, 0xff, 0xff);
-const POPUP_BORDER: egui::Color32 = egui::Color32::from_rgb(0xd0, 0xd7, 0xde);
-const POPUP_SHADOW: egui::Color32 = egui::Color32::from_rgba_unmultiplied_const(140, 149, 159, 77);
-const DIVIDER_COLOR: egui::Color32 = egui::Color32::from_rgb(0xea, 0xee, 0xf2);
-const HOVER_BACKGROUND: egui::Color32 = egui::Color32::from_black_alpha(11);
-const TEXT_COLOR: egui::Color32 = egui::Color32::from_rgb(0x1f, 0x23, 0x28);
-const MUTED_TEXT_COLOR: egui::Color32 = egui::Color32::from_rgb(0x57, 0x60, 0x6a);
-const SUBTLE_TEXT_COLOR: egui::Color32 = egui::Color32::from_rgb(0x8b, 0x94, 0x9e);
-const DISMISS_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(0xe5, 0xe5, 0xe5);
-const BUTTON_BACKGROUND: egui::Color32 = egui::Color32::from_rgb(0xef, 0xef, 0xef);
-const BUTTON_TEXT_COLOR: egui::Color32 = egui::Color32::from_rgb(0x00, 0x00, 0x00);
 
 /// Measured heading and wrapped body shared by tip painting and popup hit-testing.
 ///
 /// Measure with the active egui painter before computing the card bounds. Retaining these galleys
 /// avoids wrapping the text differently when drawing and lets shorter tips shrink naturally.
 /// The heading reserves space for a decorative bulb; the body retains the full content width.
+/// The galleys have no color, so a palette change does not change the measured layout.
 pub struct TipLayout {
     title: Arc<egui::Galley>,
     body: Arc<egui::Galley>,
@@ -69,10 +58,10 @@ impl TipLayout {
             title: painter.layout(
                 "Tip".to_owned(),
                 fonts::bold(TIP_FONT_SIZE),
-                TEXT_COLOR,
+                egui::Color32::PLACEHOLDER,
                 width - TIP_ICON_SIZE - TIP_ICON_GAP,
             ),
-            body: painter.layout(tip.to_owned(), font, MUTED_TEXT_COLOR, width),
+            body: painter.layout(tip.to_owned(), font, egui::Color32::PLACEHOLDER, width),
         }
     }
 
@@ -213,7 +202,7 @@ fn show_card<R>(
         .constrain(false)
         .show(ctx, |ui| {
             ui.set_max_size(rect.size());
-            card_frame()
+            card_frame(PopupPalette::of(ui.ctx()))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
 
@@ -235,16 +224,16 @@ fn show_card<R>(
 
 /// The background, border, rounded corners, and shadow shared by both popup cards and tooltips,
 /// like the Chrome extension's `.harper-container` and `.harper-flyout`.
-fn card_frame() -> egui::Frame {
+fn card_frame(palette: &PopupPalette) -> egui::Frame {
     egui::Frame::new()
-        .fill(POPUP_BACKGROUND)
-        .stroke(egui::Stroke::new(BORDER_WIDTH, POPUP_BORDER))
+        .fill(palette.popup_background)
+        .stroke(egui::Stroke::new(BORDER_WIDTH, palette.popup_border))
         .corner_radius(egui::CornerRadius::same(CARD_CORNER_RADIUS))
         .shadow(egui::Shadow {
             offset: [0, 4],
             blur: 12,
             spread: 0,
-            color: POPUP_SHADOW,
+            color: palette.popup_shadow,
         })
 }
 
@@ -307,21 +296,22 @@ fn render_suggestion_list(
 fn render_tip_drawer(ui: &mut egui::Ui, tip: &TipLayout) {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(LIST_WIDTH, tip.height()), egui::Sense::hover());
+    let palette = PopupPalette::of(ui.ctx());
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, TIP_BACKGROUND);
+    painter.rect_filled(rect, 0.0, palette.tip_background);
     painter.hline(
         rect.x_range(),
         rect.top() + DIVIDER_WIDTH / 2.0,
-        egui::Stroke::new(DIVIDER_WIDTH, DIVIDER_COLOR),
+        egui::Stroke::new(DIVIDER_WIDTH, palette.divider),
     );
     let (icon_rect, title_rect) =
         tip.heading_rects(rect.min + egui::vec2(TIP_PADDING, DIVIDER_WIDTH + TIP_PADDING));
-    draw_lightbulb_icon(painter, icon_rect, TEXT_COLOR);
-    painter.galley(title_rect.min, tip.title.clone(), TEXT_COLOR);
+    draw_lightbulb_icon(painter, icon_rect, palette.text);
+    painter.galley(title_rect.min, tip.title.clone(), palette.text);
     painter.galley(
         rect.min + egui::vec2(TIP_PADDING, tip.body_offset()),
         tip.body.clone(),
-        MUTED_TEXT_COLOR,
+        palette.muted_text,
     );
 }
 
@@ -357,10 +347,11 @@ fn suggestion_row(
 ) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(LIST_WIDTH, ROW_HEIGHT), egui::Sense::click());
+    let palette = PopupPalette::of(ui.ctx());
     let painter = ui.painter();
 
     if selected || response.hovered() {
-        painter.rect_filled(rect, 0.0, HOVER_BACKGROUND);
+        painter.rect_filled(rect, 0.0, palette.hover_background);
     }
 
     let swatch = egui::Rect::from_min_size(
@@ -374,13 +365,13 @@ fn suggestion_row(
     let label_left = swatch.right() + 8.0;
     let label = single_line_galley(ui, label, 13.0, chevron_left - 8.0 - label_left);
 
-    paint_text(painter, label_left, rect.center().y, label, TEXT_COLOR);
+    paint_text(painter, label_left, rect.center().y, label, palette.text);
     paint_text(
         painter,
         chevron_left,
         rect.center().y,
         chevron,
-        SUBTLE_TEXT_COLOR,
+        palette.subtle_text,
     );
 
     hover_text(
@@ -394,6 +385,7 @@ fn suggestion_row(
 /// The close button sits over the footer's right edge, where
 /// the footer leaves 26 points of padding for it.
 fn render_list_footer(ui: &mut egui::Ui, action: &mut Option<LintCardAction>) {
+    let palette = PopupPalette::of(ui.ctx());
     ui.add_space(4.0);
 
     let (rect, _) = ui.allocate_exact_size(
@@ -403,7 +395,7 @@ fn render_list_footer(ui: &mut egui::Ui, action: &mut Option<LintCardAction>) {
     ui.painter().hline(
         rect.x_range(),
         rect.top() + DIVIDER_WIDTH / 2.0,
-        egui::Stroke::new(DIVIDER_WIDTH, DIVIDER_COLOR),
+        egui::Stroke::new(DIVIDER_WIDTH, palette.divider),
     );
 
     let settings_rect = egui::Rect::from_min_max(
@@ -418,14 +410,14 @@ fn render_list_footer(ui: &mut egui::Ui, action: &mut Option<LintCardAction>) {
 
     if settings.hovered() {
         ui.painter()
-            .rect_filled(settings_rect, 0.0, HOVER_BACKGROUND);
+            .rect_filled(settings_rect, 0.0, palette.hover_background);
     }
 
     let icon_rect = egui::Rect::from_min_size(
         egui::pos2(settings_rect.left() + 10.0, settings_rect.center().y - 7.0),
         egui::vec2(14.0, 14.0),
     );
-    draw_glyph(ui, icon_rect, Glyph::Sliders, MUTED_TEXT_COLOR);
+    draw_glyph(ui, icon_rect, Glyph::Sliders, palette.muted_text);
 
     let label_left = icon_rect.right() + 6.0;
     let label = single_line_galley(
@@ -439,7 +431,7 @@ fn render_list_footer(ui: &mut egui::Ui, action: &mut Option<LintCardAction>) {
         label_left,
         settings_rect.center().y,
         label,
-        MUTED_TEXT_COLOR,
+        palette.muted_text,
     );
 
     if hover_text(
@@ -466,9 +458,9 @@ fn render_list_footer(ui: &mut egui::Ui, action: &mut Option<LintCardAction>) {
         egui::Sense::click(),
     );
     let close_color = if close.hovered() {
-        TEXT_COLOR
+        palette.text
     } else {
-        MUTED_TEXT_COLOR
+        palette.muted_text
     };
     paint_text(
         ui.painter(),
@@ -499,6 +491,7 @@ fn render_flyout(
     markdown_cache: &mut CommonMarkCache,
     action: &mut Option<LintCardAction>,
 ) {
+    let palette = PopupPalette::of(ui.ctx());
     render_kind_header(ui, lint.lint_kind, is_llm_lint);
 
     egui::Frame::new()
@@ -523,7 +516,7 @@ fn render_flyout(
                 if flyout_button(
                     ui,
                     ButtonContent::Text("Dismiss"),
-                    DISMISS_BACKGROUND,
+                    palette.dismiss_background,
                     "Ignore this lint",
                 )
                 .clicked()
@@ -535,7 +528,7 @@ fn render_flyout(
                     && flyout_button(
                         ui,
                         ButtonContent::Glyph(Glyph::BookDown),
-                        BUTTON_BACKGROUND,
+                        palette.button_background,
                         "Add word to user dictionary",
                     )
                     .clicked()
@@ -572,7 +565,7 @@ fn render_kind_header(ui: &mut egui::Ui, lint_kind: LintKind, is_llm_lint: bool)
         rect.left() + 10.0,
         (rect.top() + border_top) / 2.0,
         label,
-        TEXT_COLOR,
+        PopupPalette::of(ui.ctx()).text,
     );
     ui.painter().rect_filled(
         egui::Rect::from_min_max(egui::pos2(rect.left(), border_top), rect.right_bottom()),
@@ -588,6 +581,7 @@ fn disable_rule_row(ui: &mut egui::Ui, is_llm_lint: bool) -> egui::Response {
         egui::vec2(FLYOUT_WIDTH, DISABLE_ROW_HEIGHT),
         egui::Sense::click(),
     );
+    let palette = PopupPalette::of(ui.ctx());
 
     if response.hovered() {
         // This row can touch the card's bottom corners, so keep the hover inside the curves.
@@ -597,19 +591,19 @@ fn disable_rule_row(ui: &mut egui::Ui, is_llm_lint: bool) -> egui::Response {
             ..Default::default()
         };
         ui.painter()
-            .rect_filled(rect, corner_radius, HOVER_BACKGROUND);
+            .rect_filled(rect, corner_radius, palette.hover_background);
     }
 
     ui.painter().hline(
         rect.x_range(),
         rect.top() + DIVIDER_WIDTH / 2.0,
-        egui::Stroke::new(DIVIDER_WIDTH, DIVIDER_COLOR),
+        egui::Stroke::new(DIVIDER_WIDTH, palette.divider),
     );
 
     let color = if response.hovered() {
-        MUTED_TEXT_COLOR
+        palette.muted_text
     } else {
-        SUBTLE_TEXT_COLOR
+        palette.subtle_text
     };
     let (text, hover) = if is_llm_lint {
         (
@@ -639,7 +633,7 @@ fn disable_rule_row(ui: &mut egui::Ui, is_llm_lint: bool) -> egui::Response {
 
 /// Renders a compact button in the style of the Chrome extension's `.harper-btn`.
 ///
-/// The fill darkens on hover, like the CSS `brightness(0.92)` filter.
+/// The fill changes on hover, like the CSS `brightness()` filter.
 fn flyout_button(
     ui: &mut egui::Ui,
     content: ButtonContent,
@@ -661,8 +655,9 @@ fn flyout_button(
     );
 
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let palette = PopupPalette::of(ui.ctx());
     let fill = if response.hovered() {
-        brightness(fill, 0.92)
+        palette.hovered_button(fill)
     } else {
         fill
     };
@@ -671,11 +666,11 @@ fn flyout_button(
     let content_rect = egui::Rect::from_center_size(rect.center(), content_size);
     match (content, galley) {
         (ButtonContent::Glyph(glyph), _) => {
-            draw_glyph(ui, content_rect, glyph, BUTTON_TEXT_COLOR);
+            draw_glyph(ui, content_rect, glyph, palette.button_text);
         }
         (ButtonContent::Text(_), Some(galley)) => {
             ui.painter()
-                .galley(content_rect.min, galley, BUTTON_TEXT_COLOR);
+                .galley(content_rect.min, galley, palette.button_text);
         }
         (ButtonContent::Text(_), None) => {}
     }
@@ -698,7 +693,7 @@ fn render_lint_message(
     lint_kind: LintKind,
 ) {
     ui.scope(|ui| {
-        let [r, g, b, _] = lint_kind_color32(lint_kind).to_array();
+        let palette = PopupPalette::of(ui.ctx());
         let style = ui.style_mut();
         style
             .text_styles
@@ -707,8 +702,8 @@ fn render_lint_message(
             .text_styles
             .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.0));
         style.spacing.item_spacing = egui::vec2(0.0, 3.0);
-        style.visuals.override_text_color = Some(MUTED_TEXT_COLOR);
-        style.visuals.code_bg_color = egui::Color32::from_rgba_unmultiplied(r, g, b, 40);
+        style.visuals.override_text_color = Some(palette.muted_text);
+        style.visuals.code_bg_color = palette.code_background(lint_kind_color32(lint_kind));
 
         CommonMarkViewer::new()
             .default_width(Some(ui.available_width() as usize))
@@ -719,17 +714,18 @@ fn render_lint_message(
 /// Applies tooltip styling that visually belongs with the suggestion popup instead of egui defaults.
 fn hover_text(response: egui::Response, hover_text: impl Into<String>) -> egui::Response {
     let hover_text = hover_text.into();
+    let palette = PopupPalette::of(&response.ctx);
 
     let mut tooltip = egui::Tooltip::for_enabled(&response);
     tooltip.popup = tooltip
         .popup
-        .frame(card_frame().inner_margin(egui::Margin::symmetric(8, 6)));
+        .frame(card_frame(palette).inner_margin(egui::Margin::symmetric(8, 6)));
     tooltip.show(|ui| {
         ui.set_max_width(260.0);
         ui.label(
             egui::RichText::new(hover_text)
                 .size(12.0)
-                .color(MUTED_TEXT_COLOR),
+                .color(palette.muted_text),
         );
     });
 
@@ -949,14 +945,6 @@ fn row_offset(shown_suggestion: Option<usize>, list_height: f32) -> f32 {
     offset.min(list_height - BORDER_WIDTH - ROW_HEIGHT).max(0.0)
 }
 
-/// Scales a color's channels, like the CSS `brightness()` filter.
-fn brightness(color: egui::Color32, factor: f32) -> egui::Color32 {
-    let [r, g, b, a] = color.to_array();
-    let scale = |channel: u8| (f32::from(channel) * factor).round().clamp(0.0, 255.0) as u8;
-
-    egui::Color32::from_rgba_premultiplied(scale(r), scale(g), scale(b), a)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,14 +1088,6 @@ mod tests {
         assert_eq!(
             suggestion_hover_text(&Suggestion::Remove, "the"),
             "Click to remove \"the\""
-        );
-    }
-
-    #[test]
-    fn brightness_darkens_opaque_colors() {
-        assert_eq!(
-            brightness(egui::Color32::from_rgb(100, 200, 0), 0.5),
-            egui::Color32::from_rgb(50, 100, 0)
         );
     }
 }

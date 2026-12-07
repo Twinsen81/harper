@@ -167,6 +167,8 @@ struct WindowManagerApp {
     occluded_windows: HashSet<WindowId>,
     overlays_paused: bool,
     overlays_hidden: bool,
+    /// The system appearance that the windows draw with, read on the event-loop thread.
+    theme: egui::Theme,
     error: Option<Error>,
 }
 
@@ -198,8 +200,24 @@ impl WindowManagerApp {
             occluded_windows: HashSet::new(),
             overlays_paused: false,
             overlays_hidden: false,
+            theme: egui::Theme::Light,
             error: None,
         }
+    }
+
+    /// Follows the system appearance while the app runs: when it changes, the windows switch to
+    /// the matching egui style and popup palette and draw again.
+    fn update_theme(&mut self) {
+        let theme = system_theme();
+        if theme == self.theme {
+            return;
+        }
+
+        self.theme = theme;
+        for window in &self.windows {
+            window.set_theme(theme);
+        }
+        self.request_redraws();
     }
 
     /// Refreshes lint geometry from the OS broker inside the event loop so repaint requests happen on
@@ -328,6 +346,8 @@ impl ApplicationHandler for WindowManagerApp {
         let now = Instant::now();
         if now.duration_since(self.last_config_poll) >= CONFIG_POLL_INTERVAL {
             self.refresh_config();
+            // `ThemeChanged` reports most appearance changes at once; this poll is the fallback.
+            self.update_theme();
             self.last_config_poll = Instant::now();
         }
 
@@ -380,9 +400,15 @@ impl ApplicationHandler for WindowManagerApp {
         }
 
         let monitors = event_loop.available_monitors().collect::<Vec<_>>();
+        self.theme = system_theme();
 
         for monitor in monitors {
-            match pollster::block_on(Window::new(event_loop, monitor, !self.overlays_hidden)) {
+            match pollster::block_on(Window::new(
+                event_loop,
+                monitor,
+                !self.overlays_hidden,
+                self.theme,
+            )) {
                 Ok(window) => self.windows.push(window),
                 Err(error) => {
                     self.error = Some(error);
@@ -420,6 +446,10 @@ impl ApplicationHandler for WindowManagerApp {
                     .request(window_id, Instant::now(), Duration::ZERO);
             }
             self.next_os_poll = Instant::now();
+        }
+
+        if matches!(&event, WindowEvent::ThemeChanged(_)) {
+            self.update_theme();
         }
 
         // Ignore queued redraws while paused: no GPU work or new animation deadlines should
@@ -495,6 +525,18 @@ fn all_displays_asleep() -> bool {
 #[cfg(not(target_os = "macos"))]
 fn all_displays_asleep() -> bool {
     false
+}
+
+/// Gets the theme of the system appearance.
+#[cfg(target_os = "macos")]
+fn system_theme() -> egui::Theme {
+    crate::mac_broker::system_theme()
+}
+
+/// Other platforms do not report their appearance yet, so the popup stays light there.
+#[cfg(not(target_os = "macos"))]
+fn system_theme() -> egui::Theme {
+    egui::Theme::Light
 }
 
 #[cfg(test)]
