@@ -6,7 +6,10 @@ use accessibility_sys::pid_t;
 /// The owned AX reference keeps the element handle alive while the overlay has focus, but does not
 /// prevent the source application from removing the element. A failed focus lookup leaves no element
 /// rather than retaining an older field or remembering an application-wide traversal fallback.
-#[derive(Clone)]
+///
+/// Two targets are equal when they have the same pid and the same element (`CFEqual`), or the
+/// same pid and no element.
+#[derive(Clone, PartialEq)]
 pub struct FocusedTarget {
     pub pid: pid_t,
     pub element: Option<AXUIElement>,

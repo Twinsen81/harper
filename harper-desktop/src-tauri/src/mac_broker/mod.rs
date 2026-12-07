@@ -9,6 +9,7 @@ mod focused_target;
 mod focused_window_pid;
 mod input_state;
 mod screenshot;
+mod shown_target;
 mod text_handler;
 mod window_stability;
 
@@ -53,6 +54,7 @@ use self::accessibility_text::RectCollector;
 use self::core_foundation_utilities::ax_element_attribute;
 use self::focused_target::FocusedTarget;
 use self::screenshot::ScreenshotPoll;
+use self::shown_target::ShownTarget;
 use self::window_stability::{
     WINDOW_MOVEMENT_SETTLE_DURATION, WindowMovementState, frontmost_window_frame_for_pid,
     settled_window_state, window_frame_changed,
@@ -76,6 +78,9 @@ pub struct MacBroker {
     window_movement: Option<WindowMovementState>,
     accessibility_activation: Option<AccessibilityActivationState>,
     screenshot_poll: ScreenshotPoll,
+    /// The target of the lints that `get_boxes` returned last. Wrapped like `last_focused` and
+    /// created on the first `get_boxes` call, so only the highlighter thread holds it.
+    shown_target: Option<SendWrapper<ShownTarget<FocusedTarget>>>,
 }
 
 impl MacBroker {
@@ -90,6 +95,7 @@ impl MacBroker {
             window_movement: None,
             accessibility_activation: None,
             screenshot_poll: ScreenshotPoll::new(Instant::now()),
+            shown_target: None,
         }
     }
 
@@ -291,6 +297,82 @@ impl MacBroker {
             }
         }
     }
+
+    /// Reads the lint boxes of the focused target, and returns the target with the result.
+    ///
+    /// `None` as the target means the focused app is unknown. `None` as the result means the
+    /// text could not be read. [`ShownTarget`] decides in `get_boxes` what such a failure means
+    /// for the drawn lints.
+    fn read_boxes(
+        &mut self,
+        lint_text: &mut LintCallback,
+    ) -> (Option<FocusedTarget>, Option<Vec<ActionableLint>>) {
+        let focused_pid = match focused_window_pid::focused_window_pid() {
+            Ok(pid) => pid,
+            Err(err) => {
+                self.window_movement = None;
+                self.reset_accessibility_activation();
+                eprintln!("Unable to identify focused window: {err}");
+                return (None, None);
+            }
+        };
+        let Some(target) = self.resolve_target(focused_pid, |pid| {
+            ax_element_attribute(&AXUIElement::application(pid), kAXFocusedUIElementAttribute).ok()
+        }) else {
+            self.window_movement = None;
+            self.reset_accessibility_activation();
+            return (None, Some(Vec::new()));
+        };
+        let pid = target.pid;
+
+        let bundle_identifier = match bundle_identifier_for_pid(pid) {
+            Ok(Some(bundle_identifier)) => bundle_identifier,
+            Ok(None) => {
+                self.window_movement = None;
+                self.reset_accessibility_activation();
+                return (Some(target), None);
+            }
+            Err(error) => {
+                self.window_movement = None;
+                self.reset_accessibility_activation();
+                eprintln!("Unable to identify focused app bundle: {error}");
+                return (Some(target), None);
+            }
+        };
+
+        if !(self.is_integration_enabled)(&bundle_identifier) {
+            self.window_movement = None;
+            self.reset_accessibility_activation();
+            return (Some(target), Some(Vec::new()));
+        }
+
+        // Hide highlights while window is moving to avoid "sliding" behavior.
+        if self.window_is_moving(pid) {
+            return (Some(target), Some(Vec::new()));
+        }
+
+        let el = AXUIElement::application(pid);
+        if !self.ensure_accessibility_activation(pid, &bundle_identifier, &el) {
+            return (Some(target), None);
+        }
+
+        let Some(focused) = target.traversal_root(focused_pid == std::process::id() as pid_t)
+        else {
+            return (Some(target), Some(Vec::new()));
+        };
+
+        let walker = TreeWalker::new();
+        let collector = RectCollector::new(
+            lint_text,
+            pid,
+            bundle_identifier.into(),
+            self.text_handler.clone(),
+        );
+
+        walker.walk(&focused, &collector);
+
+        (Some(target), collector.unwrap_rects())
+    }
 }
 
 impl Drop for MacBroker {
@@ -311,71 +393,11 @@ impl OsBroker for MacBroker {
     }
 
     fn get_boxes(&mut self, lint_text: &mut LintCallback) -> Option<Vec<ActionableLint>> {
-        let focused_pid = match focused_window_pid::focused_window_pid() {
-            Ok(pid) => pid,
-            Err(err) => {
-                self.window_movement = None;
-                self.reset_accessibility_activation();
-                eprintln!("Unable to identify focused window: {err}");
-                return None;
-            }
-        };
-        let Some(target) = self.resolve_target(focused_pid, |pid| {
-            ax_element_attribute(&AXUIElement::application(pid), kAXFocusedUIElementAttribute).ok()
-        }) else {
-            self.window_movement = None;
-            self.reset_accessibility_activation();
-            return Some(Vec::new());
-        };
-        let pid = target.pid;
+        let (target, boxes) = self.read_boxes(lint_text);
 
-        let bundle_identifier = match bundle_identifier_for_pid(pid) {
-            Ok(Some(bundle_identifier)) => bundle_identifier,
-            Ok(None) => {
-                self.window_movement = None;
-                self.reset_accessibility_activation();
-                return None;
-            }
-            Err(error) => {
-                self.window_movement = None;
-                self.reset_accessibility_activation();
-                eprintln!("Unable to identify focused app bundle: {error}");
-                return None;
-            }
-        };
-
-        if !(self.is_integration_enabled)(&bundle_identifier) {
-            self.window_movement = None;
-            self.reset_accessibility_activation();
-            return Some(Vec::new());
-        }
-
-        // Hide highlights while window is moving to avoid "sliding" behavior.
-        if self.window_is_moving(pid) {
-            return Some(Vec::new());
-        }
-
-        let el = AXUIElement::application(pid);
-        if !self.ensure_accessibility_activation(pid, &bundle_identifier, &el) {
-            return None;
-        }
-
-        let Some(focused) = target.traversal_root(focused_pid == std::process::id() as pid_t)
-        else {
-            return Some(Vec::new());
-        };
-
-        let walker = TreeWalker::new();
-        let collector = RectCollector::new(
-            lint_text,
-            pid,
-            bundle_identifier.into(),
-            self.text_handler.clone(),
-        );
-
-        walker.walk(&focused, &collector);
-
-        collector.unwrap_rects()
+        self.shown_target
+            .get_or_insert_with(|| SendWrapper::new(ShownTarget::default()))
+            .decide(target, boxes)
     }
 
     fn cursor_position(&self) -> Option<egui::Pos2> {
