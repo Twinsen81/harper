@@ -23,6 +23,7 @@ use harper_core::{
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::stderr;
+use std::time::Duration;
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -35,7 +36,7 @@ use tracing_subscriber::FmtSubscriber;
 use crate::os_broker::{AccessibilityPermissionStatus, OsBroker};
 use tokio::{
     io::{Stdin, Stdout},
-    runtime::{Builder, Runtime},
+    runtime::{Builder, Handle, Runtime},
     sync::Mutex,
 };
 
@@ -109,6 +110,33 @@ fn warm_app_search_cache(app: tauri::AppHandle) {
     });
 }
 
+/// PROTOTYPE: how long the start-up warm-up is sent again while the model server cannot be
+/// reached. At login, Harper can start before the model server listens.
+const LLM_WARM_UP_RETRY_FOR: Duration = Duration::from_secs(90);
+
+/// PROTOTYPE: the pause between two warm-up attempts.
+const LLM_WARM_UP_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+
+/// PROTOTYPE: sends a short request to the model server when the LLM check is on, so that
+/// the server loads the model before the first real check. The request runs in the
+/// background on `runtime` and is sent again while the server cannot be reached (see
+/// [`LLM_WARM_UP_RETRY_FOR`]). A failure is only logged. Returns `None` when the check is off.
+fn warm_up_llm(settings: &LlmSettings, runtime: &Handle) -> Option<tokio::task::JoinHandle<()>> {
+    if !settings.check.enabled {
+        return None;
+    }
+
+    let config = settings.check.clone();
+    Some(runtime.spawn(async move {
+        if let Err(error) = harper_llm::LlmChecker::default()
+            .warm_up_with_retry(&config, LLM_WARM_UP_RETRY_FOR, LLM_WARM_UP_RETRY_INTERVAL)
+            .await
+        {
+            eprintln!("failed to warm up the LLM model: {error:#}");
+        }
+    }))
+}
+
 pub fn main() {
     let subscriber = FmtSubscriber::builder()
         .map_writer(move |_| stderr)
@@ -162,6 +190,7 @@ pub fn run_tauri() {
     };
 
     let show_onboarding = config.onboarding_state != OnboardingState::Complete;
+    warm_up_llm(&config.llm, async_runtime.handle());
     let broker = platform_broker(|_| false);
 
     let should_start_highlighter = config.highlighter_service_enabled
@@ -622,4 +651,52 @@ fn apply_highlighter_config(
     *llm_settings.borrow_mut() = config.llm.clone();
     *snapshot.borrow_mut() = config;
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// Returns a listener that accepts connections but never answers, and LLM settings
+    /// that point to it.
+    fn silent_server(enabled: bool) -> (TcpListener, LlmSettings) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let mut settings = LlmSettings::default();
+        settings.check.enabled = enabled;
+        settings.check.endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        settings.check.timeout_ms = 500;
+
+        (listener, settings)
+    }
+
+    #[tokio::test]
+    async fn llm_warm_up_sends_one_request_when_the_check_is_on() {
+        let (listener, settings) = silent_server(true);
+
+        // The server does not answer, so the request times out. A timeout is not retried,
+        // and the failure is only logged.
+        warm_up_llm(&settings, &Handle::current())
+            .unwrap()
+            .await
+            .unwrap();
+
+        assert!(listener.accept().is_ok());
+        assert!(listener.accept().is_err());
+    }
+
+    #[tokio::test]
+    async fn llm_warm_up_sends_nothing_when_the_check_is_off() {
+        let (listener, settings) = silent_server(false);
+
+        assert!(warm_up_llm(&settings, &Handle::current()).is_none());
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(listener.accept().is_err());
+    }
 }

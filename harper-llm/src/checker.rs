@@ -9,18 +9,18 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use harper_core::linting::{Lint, LintKind, Suggestion};
 use harper_core::{Dialect, Document, Span, Token, TokenStringExt};
 use lru::LruCache;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::LlmConfig;
 use crate::check::{Outcome, interpret, prepare};
-use crate::prompt::{ECHO_NOTE, PROMPT_VERSION};
+use crate::prompt::{ECHO_NOTE, PROMPT_VERSION, set_model_fields};
 
 /// The maximum number of echoed sentences that are sent again, per batch.
 const MAX_ECHO_RETRIES: usize = 4;
@@ -222,6 +222,36 @@ impl LlmChecker {
         })
     }
 
+    /// Sends one minimal chat completions request, so that the model server loads the
+    /// configured model before the first real check. The answer is not used.
+    pub async fn warm_up(&self, config: &LlmConfig) -> Result<()> {
+        self.complete(config, &warm_up_body(config)).await?;
+        Ok(())
+    }
+
+    /// Calls [`Self::warm_up`] and sends it again while the server cannot be reached
+    /// (for example, while the model server is still starting at login), every `interval`,
+    /// until `retry_for` has passed. Stops at the first success or at any other error.
+    pub async fn warm_up_with_retry(
+        &self,
+        config: &LlmConfig,
+        retry_for: Duration,
+        interval: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + retry_for;
+
+        loop {
+            match self.warm_up(config).await {
+                Err(error)
+                    if is_connection_error(&error) && Instant::now() + interval < deadline =>
+                {
+                    tokio::time::sleep(interval).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     /// Sends one chat completions request and returns the response body.
     pub async fn complete(&self, config: &LlmConfig, body: &Value) -> Result<String> {
         let _slot = self.request_slot.acquire().await?;
@@ -245,6 +275,29 @@ impl LlmChecker {
 
         Ok(text)
     }
+}
+
+/// The body of a warm-up request: a few words and one output token.
+fn warm_up_body(config: &LlmConfig) -> Value {
+    let mut body = json!({
+        "temperature": 0,
+        "stream": false,
+        "max_tokens": 1,
+        "messages": [{ "role": "user", "content": "Reply with OK." }],
+    });
+
+    set_model_fields(config, &mut body);
+
+    body
+}
+
+/// Whether the request failed because no connection to the server was possible.
+fn is_connection_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(reqwest::Error::is_connect)
+    })
 }
 
 /// Splits sentences into request batches of at most [`LlmConfig::batch_size`] sentences
@@ -357,7 +410,6 @@ fn lint_kind(kind: &str) -> LintKind {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -616,5 +668,150 @@ mod tests {
         assert!(checker.pending.lock().unwrap().is_empty());
         assert!(checker.cache.lock().unwrap().is_empty());
         assert_eq!(checker.generation(), 0);
+    }
+
+    /// Returns the JSON body of an HTTP request that [`read_request`] received.
+    fn request_json(request: &str) -> Value {
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn warm_up_sends_one_small_request_with_the_model() {
+        let (endpoint, requests) = mock_server(vec![completion(json!([]))]).await;
+        let config = LlmConfig {
+            enabled: true,
+            endpoint,
+            model: "google/gemma-4-12b".to_owned(),
+            ..LlmConfig::default()
+        };
+
+        LlmChecker::default().warm_up(&config).await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /v1/chat/completions "));
+        let body = request_json(&requests[0]);
+        assert_eq!(body["model"], "google/gemma-4-12b");
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["max_tokens"], 1);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn warm_up_body_omits_empty_optional_fields() {
+        let config = LlmConfig {
+            reasoning_effort: String::new(),
+            ..LlmConfig::default()
+        };
+
+        let body = warm_up_body(&config);
+
+        assert!(body.get("model").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_warm_up_returns_an_error() {
+        let config = LlmConfig {
+            enabled: true,
+            // Nothing listens on port 9 (discard) on a normal machine.
+            endpoint: "http://127.0.0.1:9/v1/chat/completions".to_owned(),
+            timeout_ms: 2_000,
+            ..LlmConfig::default()
+        };
+
+        assert!(LlmChecker::default().warm_up(&config).await.is_err());
+    }
+
+    /// Returns an address where nothing listens now.
+    fn free_address() -> std::net::SocketAddr {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn warm_up_retries_until_the_server_listens() {
+        let address = free_address();
+        let config = LlmConfig {
+            enabled: true,
+            endpoint: format!("http://{address}/v1/chat/completions"),
+            ..LlmConfig::default()
+        };
+
+        let warm_up = tokio::spawn(async move {
+            LlmChecker::default()
+                .warm_up_with_retry(&config, Duration::from_secs(10), Duration::from_millis(50))
+                .await
+        });
+
+        // The first attempts get "connection refused". Then the server starts.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let listener = TcpListener::bind(address).await.unwrap();
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .expect("the warm-up was not sent again after the connection error")
+            .unwrap();
+        let request = read_request(&mut stream).await;
+        let body = completion(json!([]));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+
+        warm_up.await.unwrap().unwrap();
+        assert_eq!(request_json(&request)["max_tokens"], 1);
+        // A successful warm-up sends nothing more.
+        let next = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(next.is_err());
+    }
+
+    #[tokio::test]
+    async fn warm_up_does_not_retry_other_errors() {
+        // The server accepts the connection but never answers, so the request times out.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let config = LlmConfig {
+            enabled: true,
+            endpoint: format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            ),
+            timeout_ms: 200,
+            ..LlmConfig::default()
+        };
+
+        let result = LlmChecker::default()
+            .warm_up_with_retry(&config, Duration::from_secs(10), Duration::from_millis(50))
+            .await;
+
+        assert!(result.is_err());
+        assert!(listener.accept().is_ok());
+        assert!(listener.accept().is_err());
+    }
+
+    #[tokio::test]
+    async fn warm_up_stops_retrying_after_the_time_limit() {
+        let config = LlmConfig {
+            enabled: true,
+            endpoint: format!("http://{}/v1/chat/completions", free_address()),
+            ..LlmConfig::default()
+        };
+        let started = Instant::now();
+
+        let result = LlmChecker::default()
+            .warm_up_with_retry(
+                &config,
+                Duration::from_millis(300),
+                Duration::from_millis(50),
+            )
+            .await;
+
+        let error = result.unwrap_err();
+        assert!(is_connection_error(&error));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
