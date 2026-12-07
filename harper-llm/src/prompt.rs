@@ -141,14 +141,20 @@ pub fn request_body(
             "json_schema": { "name": "fixes", "strict": true, "schema": answer_schema() },
         });
     }
+    set_model_fields(config, &mut body);
+
+    body
+}
+
+/// Sets the optional `model` and `reasoning_effort` request fields. An empty value omits
+/// its field.
+pub fn set_model_fields(config: &LlmConfig, body: &mut Value) {
     if !config.model.is_empty() {
         body["model"] = Value::String(config.model.clone());
     }
     if !config.reasoning_effort.is_empty() {
         body["reasoning_effort"] = Value::String(config.reasoning_effort.clone());
     }
-
-    body
 }
 
 #[cfg(test)]
