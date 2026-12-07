@@ -17,6 +17,7 @@ use core_foundation::{
     base::{CFRange, CFType, TCFType},
     string::CFString,
 };
+use harper_core::Span;
 use std::ptr;
 
 /// Brings the editor's app back to the front when a click on Harper's popup made
@@ -87,6 +88,27 @@ fn selected_range_attribute() -> AXAttribute<CFType> {
 
 fn selected_text_attribute() -> AXAttribute<CFType> {
     AXAttribute::new(&CFString::new(kAXSelectedTextAttribute))
+}
+
+/// PROTOTYPE: whether the editor's text ranges count the characters of `span` in `text` like
+/// the text does. A different count means non-text content (an inline image or a mention) in
+/// the range. Returns `true` when AXStringForRange cannot confirm the ends of the range.
+pub fn range_has_only_text(element: &AXUIElement, text: &str, span: Span<char>) -> bool {
+    let prefix = |n| text.chars().take(n).collect::<String>();
+    let units = text
+        .chars()
+        .skip(span.start)
+        .take(span.len())
+        .map(char::len_utf16)
+        .sum::<usize>() as isize;
+
+    match (
+        prefix_offset(element, &prefix(span.start)),
+        prefix_offset(element, &prefix(span.end)),
+    ) {
+        (Some(start), Some(end)) => end - start == units,
+        _ => true,
+    }
 }
 
 /// Sets the editor's selection without waiting for it to take effect.

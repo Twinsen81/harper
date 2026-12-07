@@ -13,12 +13,13 @@ use self::{
     draw_highlight::draw_highlight,
     popup_layout::{PopupLayout, approach},
     render_lint_card::{
-        FIRST_ROW_OFFSET, LintCardAction, TipLayout, popup_layout_for_lint, render_lint_card,
-        row_count, sidebar_target,
+        FIRST_ROW_OFFSET, FixAllRow, LintCardAction, TipLayout, popup_layout_for_lint,
+        render_lint_card, row_count, sidebar_target,
     },
 };
-use super::{AddToDictionary, DisableRule, IgnoreLint, OpenSettings};
+use super::{AddToDictionary, DisableRule, IgnoreLint, OpenSettings, PendingFixAll, StartFixAll};
 use crate::{
+    fix_all::VisibleLint,
     lint_kind_color::lint_kind_color,
     rect::{ActionableLint, Rect},
 };
@@ -80,6 +81,19 @@ pub struct RenderState {
     disable_rule: DisableRule,
 
     open_settings: OpenSettings,
+
+    /// PROTOTYPE: called when the user clicks "Fix all".
+    start_fix_all: StartFixAll,
+
+    /// PROTOTYPE: the "Fix all" request that waits for the LLM. It is not part of the popup
+    /// session: new LLM lints can arrive during the wait and change the lint indices.
+    fix_all: Option<FixAllSession>,
+}
+
+/// PROTOTYPE: a "Fix all" request for the text field with the text `source_text`.
+struct FixAllSession {
+    source_text: String,
+    pending: PendingFixAll,
 }
 
 impl RenderState {
@@ -91,6 +105,7 @@ impl RenderState {
         add_to_dictionary: AddToDictionary,
         disable_rule: DisableRule,
         open_settings: OpenSettings,
+        start_fix_all: StartFixAll,
     ) -> Self {
         let mut state = Self {
             last_lints: None,
@@ -106,6 +121,8 @@ impl RenderState {
             add_to_dictionary,
             disable_rule,
             open_settings,
+            start_fix_all,
+            fix_all: None,
         };
         state.set_lints(rects);
         state
@@ -137,7 +154,10 @@ impl RenderState {
                 })
         });
         if !same_lint {
-            self.close_popup();
+            match self.fix_all_lint_index(&lints) {
+                Some(index) => self.highlighted_lint = Some(index),
+                None => self.close_popup(),
+            }
         }
         self.last_lints = Some(lints);
 
@@ -154,6 +174,102 @@ impl RenderState {
 
     fn lints(&self) -> &[ActionableLint] {
         self.last_lints.as_deref().unwrap_or_default()
+    }
+
+    /// PROTOTYPE: while "Fix all" waits, the popup stays on the clicked lint when only its index
+    /// changes, so that the working state stays visible. Returns the lint's index in `lints`.
+    fn fix_all_lint_index(&self, lints: &[ActionableLint]) -> Option<usize> {
+        let session = self.fix_all.as_ref()?;
+        let old = self.lints().get(self.highlighted_lint?)?;
+        if old.source_text != session.source_text {
+            return None;
+        }
+
+        lints.iter().position(|new| {
+            new.rule_name == old.rule_name
+                && new.lint.span == old.lint.span
+                && new.source_text == old.source_text
+        })
+    }
+
+    /// PROTOTYPE: the "Fix all" row of the popup of the lint at `index`, or `None` when its text
+    /// element has no writer.
+    fn fix_all_row(&self, index: usize) -> Option<FixAllRow> {
+        let lint = self.lints().get(index)?;
+        lint.fix_all_writer()?;
+
+        Some(FixAllRow {
+            count: self
+                .lints()
+                .iter()
+                .filter(|other| other.source_text == lint.source_text)
+                .count(),
+            working: self
+                .fix_all
+                .as_ref()
+                .is_some_and(|session| session.source_text == lint.source_text),
+        })
+    }
+
+    /// PROTOTYPE: starts "Fix all" for the text field of the lint at `index` with all its
+    /// visible lints, unless a request already waits. Writes at once when the edits are ready.
+    fn start_fix_all(&mut self, index: usize) {
+        if self.fix_all.is_some() {
+            eprintln!("Fix all: another request waits, the click is ignored");
+            return;
+        }
+        let Some(source_text) = self.lints().get(index).map(|lint| lint.source_text.clone()) else {
+            return;
+        };
+
+        let visible = self
+            .lints()
+            .iter()
+            .filter(|lint| lint.source_text == source_text)
+            .map(|lint| VisibleLint {
+                rule_name: lint.rule_name.clone(),
+                lint: lint.lint.clone(),
+            })
+            .collect();
+        let pending = (self.start_fix_all)(&source_text, visible);
+        self.fix_all = Some(FixAllSession {
+            source_text,
+            pending,
+        });
+        self.poll_fix_all();
+    }
+
+    /// PROTOTYPE: asks the waiting "Fix all" request for its edits. When they are ready, writes
+    /// them into the text field and closes the popup. Nothing is written when no lint of the
+    /// latest read has the text of the request: the text changed, or the field is gone.
+    ///
+    /// Returns whether the display needs repainting.
+    pub fn poll_fix_all(&mut self) -> bool {
+        let Some(session) = self.fix_all.as_mut() else {
+            return false;
+        };
+        let Some(edits) = (session.pending)() else {
+            return false;
+        };
+        let source_text = std::mem::take(&mut session.source_text);
+        self.fix_all = None;
+
+        let writer = self
+            .lints()
+            .iter()
+            .find(|lint| lint.source_text == source_text)
+            .and_then(ActionableLint::fix_all_writer);
+        match writer {
+            Some(_) if edits.is_empty() => eprintln!("Fix all: nothing to fix"),
+            Some(writer) => {
+                eprintln!("Fix all: writing {} edits", edits.len());
+                writer(&edits);
+            }
+            None => eprintln!("Fix all: the text changed, nothing is written"),
+        }
+
+        self.close_popup();
+        true
     }
 
     /// Updates which lint owns the suggestion popup without exposing render-state internals.
@@ -200,6 +316,15 @@ impl RenderState {
         self.current_tip = None;
         self.current_sidebar_position = FIRST_ROW_OFFSET;
         self.flyout_height = None;
+    }
+
+    /// Closes the popup at the user's request: the close button, Escape, or a click outside.
+    /// PROTOTYPE: this also cancels a waiting "Fix all" request.
+    pub fn dismiss_popup(&mut self) {
+        if self.fix_all.take().is_some() {
+            eprintln!("Fix all: cancelled");
+        }
+        self.close_popup();
     }
 
     /// Whether a lint's suggestion popup is open.
@@ -283,10 +408,12 @@ impl RenderState {
 
             let positioned_lint = &self.lints()[index];
             let rect = to_window_space(&positioned_lint.rect, window_rect);
+            let fix_all = self.fix_all_row(index);
             let layout = popup_layout_for_lint(
                 &rect,
                 egui::Rect::from_min_size(egui::Pos2::ZERO, window_rect.size()),
                 &positioned_lint.lint,
+                fix_all.is_some(),
                 self.current_sidebar_position,
                 tip_layout.as_ref().map_or(0.0, TipLayout::height),
                 self.flyout_height,
@@ -294,6 +421,7 @@ impl RenderState {
             let lint = positioned_lint.lint.clone();
             let source_text = positioned_lint.source_text.clone();
             let popup_before = (self.highlighted_lint, self.shown_suggestion);
+            let fix_all_before = self.fix_all.is_some();
             let is_llm_lint = positioned_lint.rule_name == harper_llm::LLM_ORIGIN_TAG;
             let flyout_height_before = self.flyout_height;
 
@@ -304,6 +432,7 @@ impl RenderState {
                 is_llm_lint,
                 &source_text,
                 self.shown_suggestion,
+                fix_all,
                 tip_layout.as_ref(),
                 &mut self.markdown_cache,
             );
@@ -324,7 +453,7 @@ impl RenderState {
             let discarded = ui.ctx().will_discard();
             let action = if discarded { None } else { action };
             match action {
-                Some(LintCardAction::Close) => self.close_popup(),
+                Some(LintCardAction::Close) => self.dismiss_popup(),
                 Some(LintCardAction::OpenSettings) => {
                     (self.open_settings)();
                     self.close_popup();
@@ -343,6 +472,10 @@ impl RenderState {
                     }
 
                     self.close_popup();
+                }
+                Some(LintCardAction::FixAll) => {
+                    eprintln!("Popup: fix all");
+                    self.start_fix_all(index);
                 }
                 Some(LintCardAction::IgnoreLint) => {
                     if let Some((lint, source_text)) =
@@ -400,6 +533,7 @@ impl RenderState {
             if animating
                 || (flyout_resized && !discarded)
                 || popup_before != (self.highlighted_lint, self.shown_suggestion)
+                || fix_all_before != self.fix_all.is_some()
             {
                 ui.ctx().request_repaint();
             }
@@ -464,11 +598,16 @@ fn lint_kind_color32(lint_kind: LintKind) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fix_all::{LineEdit, TextEdit};
     use harper_core::{
         Span,
         linting::{Lint, Suggestion},
     };
-    use std::{cell::Cell, rc::Rc, time::Duration};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+        time::Duration,
+    };
 
     fn lint_at(x: f64) -> ActionableLint {
         ActionableLint::new(
@@ -495,6 +634,7 @@ mod tests {
             Box::new(|_| {}),
             Box::new(|_| {}),
             Box::new(|| {}),
+            Box::new(|_, _| Box::new(|| Some(Vec::new()))),
         )
     }
 
@@ -716,13 +856,233 @@ mod tests {
         );
     }
 
+    type Writes = Rc<RefCell<Vec<Vec<LineEdit>>>>;
+    /// The edits that the next poll of the pending "Fix all" request returns.
+    type Ready = Rc<RefCell<Option<Vec<LineEdit>>>>;
+    /// The text and the number of visible lints of each started "Fix all" request.
+    type Started = Rc<RefCell<Vec<(String, usize)>>>;
+
+    /// `lint_at(x)` in the text field with the text `source`, with a "Fix all" writer that
+    /// records its edits in `writes`.
+    fn lint_in(x: f64, source: &str, writes: &Writes) -> ActionableLint {
+        let mut lint = lint_at(x);
+        lint.source_text = source.to_owned();
+        let writes = writes.clone();
+        lint.with_fix_all_writer(Rc::new(move |edits| {
+            writes.borrow_mut().push(edits.to_vec())
+        }))
+    }
+
+    fn fix_all_state(lints: Vec<ActionableLint>, ready: &Ready, started: &Started) -> RenderState {
+        let ready = ready.clone();
+        let started = started.clone();
+        RenderState::new(
+            lints,
+            Box::new(|_, _| {}),
+            Box::new(|_| {}),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(move |text, visible| {
+                started.borrow_mut().push((text.to_owned(), visible.len()));
+                let ready = ready.clone();
+                Box::new(move || ready.borrow_mut().take())
+            }),
+        )
+    }
+
+    fn one_edit() -> Vec<LineEdit> {
+        let edit = TextEdit {
+            span: Span::new(0, 3),
+            text: "the".to_owned(),
+        };
+        vec![LineEdit {
+            combined: edit.clone(),
+            parts: vec![edit],
+        }]
+    }
+
+    #[test]
+    fn click_on_fix_all_row_starts_the_working_state() {
+        let writes = Writes::default();
+        let ready = Ready::default();
+        let started = Started::default();
+        let lints = vec![
+            lint_in(100.0, "teh word", &writes),
+            lint_in(300.0, "teh word", &writes),
+            lint_in(500.0, "another field", &writes),
+        ];
+        let context = egui::Context::default();
+        let mut state = fix_all_state(lints, &ready, &started);
+        state.open_popup(Some(0), || None);
+        for _ in 0..30 {
+            paint_frame(&mut state, &context, 0, Vec::new());
+        }
+        assert_eq!(
+            state.fix_all_row(0),
+            Some(FixAllRow {
+                count: 2,
+                working: false
+            })
+        );
+
+        // The row below the two suggestion rows (30 points each).
+        let pos = state.popup_layout().unwrap().list.min
+            + egui::vec2(80.0, FIRST_ROW_OFFSET + 2.0 * 30.0 + 15.0);
+        for pressed in [true, false] {
+            let delay = paint_frame(
+                &mut state,
+                &context,
+                0,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert_eq!(delay, Duration::ZERO);
+        }
+
+        assert_eq!(*started.borrow(), [("teh word".to_owned(), 2)]);
+        assert_eq!(
+            state.fix_all_row(0),
+            Some(FixAllRow {
+                count: 2,
+                working: true
+            })
+        );
+        assert_eq!(state.highlighted_lint, Some(0));
+        assert!(writes.borrow().is_empty());
+        assert!(!state.poll_fix_all());
+    }
+
+    #[test]
+    fn ready_fix_all_writes_once_and_closes_the_popup() {
+        let writes = Writes::default();
+        let ready = Ready::default();
+        let started = Started::default();
+        let mut state = fix_all_state(vec![lint_in(100.0, "teh word", &writes)], &ready, &started);
+        state.open_popup(Some(0), || None);
+        state.start_fix_all(0);
+        assert!(state.has_popup());
+
+        *ready.borrow_mut() = Some(one_edit());
+        assert!(state.poll_fix_all());
+
+        assert_eq!(*writes.borrow(), [one_edit()]);
+        assert!(!state.has_popup());
+        assert!(state.fix_all.is_none());
+        assert!(!state.poll_fix_all());
+        assert_eq!(writes.borrow().len(), 1);
+    }
+
+    #[test]
+    fn fix_all_that_is_ready_at_once_writes_at_the_click() {
+        let writes = Writes::default();
+        let ready = Ready::new(RefCell::new(Some(one_edit())));
+        let started = Started::default();
+        let mut state = fix_all_state(vec![lint_in(100.0, "teh word", &writes)], &ready, &started);
+        state.open_popup(Some(0), || None);
+
+        state.start_fix_all(0);
+
+        assert_eq!(*writes.borrow(), [one_edit()]);
+        assert!(!state.has_popup());
+    }
+
+    #[test]
+    fn changed_text_during_fix_all_writes_nothing() {
+        let writes = Writes::default();
+        let new_writes = Writes::default();
+        let ready = Ready::default();
+        let started = Started::default();
+        let mut state = fix_all_state(vec![lint_in(100.0, "teh word", &writes)], &ready, &started);
+        state.open_popup(Some(0), || None);
+        state.start_fix_all(0);
+
+        state.set_lints(vec![lint_in(100.0, "teh words", &new_writes)]);
+        *ready.borrow_mut() = Some(one_edit());
+        assert!(state.poll_fix_all());
+
+        assert!(writes.borrow().is_empty());
+        assert!(new_writes.borrow().is_empty());
+        assert!(state.fix_all.is_none());
+    }
+
+    #[test]
+    fn popup_follows_the_clicked_lint_while_fix_all_waits() {
+        let writes = Writes::default();
+        let ready = Ready::default();
+        let started = Started::default();
+        let mut state = fix_all_state(vec![lint_in(100.0, "teh word", &writes)], &ready, &started);
+        state.open_popup(Some(0), || None);
+        state.start_fix_all(0);
+
+        // A new LLM lint arrives before the clicked lint.
+        let mut new_lint = lint_in(300.0, "teh word", &writes);
+        new_lint.rule_name = "LocalLlm".to_owned();
+        new_lint.lint.span = Span::new(4, 8);
+        state.set_lints(vec![new_lint, lint_in(100.0, "teh word", &writes)]);
+
+        assert_eq!(state.highlighted_lint, Some(1));
+        assert_eq!(state.fix_all_row(1).map(|row| row.working), Some(true));
+    }
+
+    #[test]
+    fn dismissed_popup_cancels_fix_all() {
+        let writes = Writes::default();
+        let ready = Ready::default();
+        let started = Started::default();
+        let mut state = fix_all_state(vec![lint_in(100.0, "teh word", &writes)], &ready, &started);
+        state.open_popup(Some(0), || None);
+        state.start_fix_all(0);
+
+        state.dismiss_popup();
+        *ready.borrow_mut() = Some(one_edit());
+
+        assert!(!state.poll_fix_all());
+        assert!(writes.borrow().is_empty());
+        assert!(!state.has_popup());
+    }
+
+    #[test]
+    fn lint_without_writer_has_no_fix_all_row() {
+        let state = state(vec![lint_at(100.0)]);
+        assert_eq!(state.fix_all_row(0), None);
+    }
+
+    #[test]
+    fn fix_all_row_makes_the_list_one_row_taller() {
+        let state = painted_popup(vec![lint_at(100.0)]);
+        let without = state.popup_layout().unwrap().list.height();
+
+        let writes = Writes::default();
+        let with = painted_popup_of(fix_all_state(
+            vec![lint_in(100.0, "teh word", &writes)],
+            &Ready::default(),
+            &Started::default(),
+        ))
+        .popup_layout()
+        .unwrap()
+        .list
+        .height();
+
+        assert_eq!(with, without + 30.0);
+    }
+
     /// A point on the built-in display far from `lint_at(100.0)` and from its popup.
     const EMPTY_SPOT: egui::Pos2 = egui::pos2(1400.0, 900.0);
 
     /// Opens the popup of the first lint and paints it until its bounds are known.
     fn painted_popup(lints: Vec<ActionableLint>) -> RenderState {
+        painted_popup_of(state(lints))
+    }
+
+    fn painted_popup_of(mut state: RenderState) -> RenderState {
         let context = egui::Context::default();
-        let mut state = state(lints);
         state.open_popup(Some(0), || None);
         for _ in 0..5 {
             paint_frame(&mut state, &context, 0, Vec::new());
@@ -997,12 +1357,20 @@ mod tests {
         let lint = harper_core::linting::Lint::default();
 
         for tip_height in [0.0, 80.0] {
-            let screen_layout =
-                popup_layout_for_lint(&rect, EXTERNAL, &lint, FIRST_ROW_OFFSET, tip_height, None);
+            let screen_layout = popup_layout_for_lint(
+                &rect,
+                EXTERNAL,
+                &lint,
+                false,
+                FIRST_ROW_OFFSET,
+                tip_height,
+                None,
+            );
             let window_layout = popup_layout_for_lint(
                 &to_window_space(&rect, EXTERNAL),
                 egui::Rect::from_min_size(egui::Pos2::ZERO, EXTERNAL.size()),
                 &lint,
+                false,
                 FIRST_ROW_OFFSET,
                 tip_height,
                 None,

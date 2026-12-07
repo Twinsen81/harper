@@ -11,6 +11,7 @@ use window_manager::{WindowManager, WindowManagerCallbacks};
 
 use harper_core::{Document, linting::Lint};
 
+use crate::fix_all::{LineEdit, VisibleLint};
 use crate::os_broker::{LintText, OsBroker};
 use crate::rect::ActionableLint;
 
@@ -19,6 +20,11 @@ type AddToDictionary = Box<dyn FnMut(&str)>;
 type DisableRule = Box<dyn FnMut(&str)>;
 type RefreshConfig = Box<dyn FnMut()>;
 type OpenSettings = Box<dyn FnMut()>;
+/// PROTOTYPE: starts "Fix all" for a text and its visible lints.
+type StartFixAll = Box<dyn FnMut(&str, Vec<VisibleLint>) -> PendingFixAll>;
+/// PROTOTYPE: one "Fix all" request. Returns the edits when they are ready, or `None` while it
+/// waits for the LLM. Call it again until it returns the edits.
+pub type PendingFixAll = Box<dyn FnMut() -> Option<Vec<LineEdit>>>;
 
 /// Public entry point for the screen highlighter system.
 ///
@@ -30,6 +36,9 @@ pub struct Highlighter {
 }
 
 impl Highlighter {
+    // PROTOTYPE: `start_fix_all` is the eighth argument. Group the callbacks in one struct
+    // before merging.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         os_broker: impl OsBroker + 'static,
         lint_text: impl FnMut(&str) -> BTreeMap<String, Vec<Lint>> + 'static,
@@ -38,6 +47,7 @@ impl Highlighter {
         disable_rule: impl FnMut(&str) + 'static,
         refresh_config: impl FnMut() + 'static,
         open_settings: impl FnMut() + 'static,
+        start_fix_all: impl FnMut(&str, Vec<VisibleLint>) -> PendingFixAll + 'static,
     ) -> Result<Self, Error> {
         let lint_text: LintText = Box::new(lint_text);
         let ignore_lint: IgnoreLint = Box::new(ignore_lint);
@@ -45,6 +55,7 @@ impl Highlighter {
         let disable_rule: DisableRule = Box::new(disable_rule);
         let refresh_config: RefreshConfig = Box::new(refresh_config);
         let open_settings: OpenSettings = Box::new(open_settings);
+        let start_fix_all: StartFixAll = Box::new(start_fix_all);
 
         Ok(Self {
             window_manager: WindowManager::new(
@@ -56,6 +67,7 @@ impl Highlighter {
                     disable_rule,
                     refresh_config,
                     open_settings,
+                    start_fix_all,
                 },
             )?,
         })

@@ -1,8 +1,8 @@
 use super::super::accessibility_text::cf_type_to_string;
 use super::edit::{EditPlan, WritePath, choose_write_path, confirm_selection, plan_edit};
 use super::selection::{
-    activate_target, prefix_offset, replace_selected_text, select_range, selected_text,
-    set_selection, text_input, type_text,
+    activate_target, prefix_offset, range_has_only_text, replace_selected_text, select_range,
+    selected_text, set_selection, text_input, type_text,
 };
 use super::{TextHandler, TextResult, TextTarget};
 use accessibility::{attribute::AXUIElementAttributes, ui_element::AXUIElement};
@@ -67,6 +67,9 @@ impl TextHandler for DefaultTextHandler {
                 Err(format!("cannot locate the suggestion in multi-line text: {reason}").into())
             }
         }
+    }
+    fn has_only_text(&self, target: &TextTarget, snapshot: &str, span: Span<char>) -> bool {
+        range_has_only_text(&target.element, snapshot, span)
     }
 }
 

@@ -14,6 +14,7 @@ use super::Error;
 use super::IgnoreLint;
 use super::OpenSettings;
 use super::RefreshConfig;
+use super::StartFixAll;
 use super::render_state::{HitTarget, RenderState};
 use super::window::Window;
 use crate::os_broker::{LintText, OsBroker};
@@ -38,6 +39,7 @@ pub struct WindowManager {
     disable_rule: DisableRule,
     refresh_config: RefreshConfig,
     open_settings: OpenSettings,
+    start_fix_all: StartFixAll,
 }
 
 pub struct WindowManagerCallbacks {
@@ -47,6 +49,7 @@ pub struct WindowManagerCallbacks {
     pub disable_rule: DisableRule,
     pub refresh_config: RefreshConfig,
     pub open_settings: OpenSettings,
+    pub start_fix_all: StartFixAll,
 }
 
 impl WindowManager {
@@ -73,6 +76,7 @@ impl WindowManager {
             disable_rule: callbacks.disable_rule,
             refresh_config: callbacks.refresh_config,
             open_settings: callbacks.open_settings,
+            start_fix_all: callbacks.start_fix_all,
         })
     }
 
@@ -94,6 +98,7 @@ impl WindowManager {
                 disable_rule: self.disable_rule,
                 refresh_config: self.refresh_config,
                 open_settings: self.open_settings,
+                start_fix_all: self.start_fix_all,
             },
         );
 
@@ -267,6 +272,7 @@ impl WindowManagerApp {
                 callbacks.add_to_dictionary,
                 callbacks.disable_rule,
                 callbacks.open_settings,
+                callbacks.start_fix_all,
             ),
             os_broker,
             lint_text: callbacks.lint_text,
@@ -421,7 +427,7 @@ impl WindowManagerApp {
             });
         if close {
             eprintln!("Popup closed by a click outside or by Escape");
-            self.render_state.close_popup();
+            self.render_state.dismiss_popup();
             self.request_redraws();
         }
     }
@@ -472,6 +478,9 @@ impl ApplicationHandler for WindowManagerApp {
                 OVERLAY_RESUME_CHECK_INTERVAL
             } else {
                 self.read_rect_updates();
+                if self.render_state.poll_fix_all() {
+                    self.request_redraws();
+                }
                 self.update_cursor_hittest(event_loop);
                 if was_paused {
                     self.request_redraws();
