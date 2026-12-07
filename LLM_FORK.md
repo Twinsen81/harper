@@ -274,9 +274,12 @@ the server and run `ollama rm gemma4:12b gemma4:12b-mxfp8 gemma4:12b-it-q8_0`, o
 ### LanguageTool
 
 Tested in December 2026 with LanguageTool 6.8 (`brew install languagetool`, which also
-installs OpenJDK 17) on the same Mac, as a separate local server:
-`languagetool-server --config /opt/homebrew/etc/languagetool/server.properties --port 8081`.
-The config file is empty, so the server ran without the n-gram data and without fastText.
+installs OpenJDK 17.0.21.1 and other dependencies, see below) on the same Mac, as a separate
+local server:
+`JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home languagetool-server --config /opt/homebrew/etc/languagetool/server.properties --port 8081`.
+The `languagetool-server` script uses `$JAVA_HOME` if it is set, so set it to Homebrew's
+OpenJDK 17 to run the same Java as this test. The config file is empty, so the server ran
+without the n-gram data and without fastText. The requests used the default level (not `picky`).
 Run the test with `cargo run --release -p harper-llm --example eval -- --languagetool`. It sends
 each item as plain text to `http://localhost:8081/v2/check` with `language=en-US` (one request
 per item) and applies the first replacement of each match. Nothing from LanguageTool is in
@@ -293,13 +296,15 @@ the repository.
 - **False positives**: "colour" and "organised, centre" (British spellings, with `en-US`),
   "we was right" inside a quotation, and "backoff" changed to "back off".
 - **Wrong fixes**: two come from Markdown, because the test sends the Markdown items as plain
-  text (`pnpm` in inline code became `ppm`, and a `$...$` formula was changed). The other two
+  text (`pnpm` in inline code became `ppm`, and a `$...$` formula was changed). LanguageTool's
+  annotated text input (the `data` parameter, which can mark Markdown as markup) was not
+  tested. The other two
   are "They was" changed to "They are" (the sentence needs "were") and "we studying" changed
   to "we're studying" with "cafe" changed to "café".
 - **By error type** (the `type` field of the fixtures): agreement 5 of 14 fixed, tense 1 of 7,
   missing word 1 of 5, comma splice and run-on 0 of 4, wrong word 6 of 10 (missed:
   their/they're, weather/whether, principle/principal, compliment/complement), verb form 4 of 5,
-  Markdown 3 of 7. All 9 errors of the types repeated word, pronoun, preposition, comparative
+  extra word 1 of 2, Markdown 3 of 7. All 9 errors of the types repeated word, pronoun, preposition, comparative
   and article were fixed.
 - **Speed**: 140 requests took 0.9-3.0 s in total. The first request after a server start took
   1.7 s (measured once, in the first `-Xmx512m` run). The first request of a run on a server
@@ -313,9 +318,18 @@ the repository.
   was not measured.
 
 LanguageTool is fast and small, but on this test it finds about half of the errors that
-Gemma 4 12B finds and it changes correct sentences. It is not integrated into Harper. To remove
-it: `brew uninstall languagetool`, then `brew autoremove` removes OpenJDK 17 if nothing else
-needs it.
+Gemma 4 12B finds and it changes correct sentences. It is not integrated into Harper.
+
+`brew install languagetool` changed more than LanguageTool. It newly installed `openjdk@17`
+17.0.21.1, `harfbuzz` 15.2.0, `graphite2` 1.3.15 and `icu4c@79` 79.1 (85 MB) as dependencies.
+It also upgraded `little-cms2` 2.19.1 to 2.20, `brotli` 1.2.0 to 1.2.1, `freetype` 2.14.3 to
+2.15.0, `libunistring` 1.4.2 to 1.5, `fontconfig` 2.18.3 to 2.18.4, `xorgproto` 2025.1 to
+2026.1, `libx11` 1.8.13 to 1.8.14, `libxrender` 0.9.12 to 0.9.13, `cairo` 1.18.4 to 1.18.6 and
+`jpeg-turbo` 3.2.0 to 3.2.1. To remove LanguageTool: `brew uninstall languagetool`, then
+`brew autoremove`. On the test Mac, `brew uses --installed` shows that only `languagetool` and
+`openjdk@17` use the four new dependencies, so `brew autoremove` removes `openjdk@17`,
+`harfbuzz`, `graphite2` and `icu4c@79` (this was not run). The upgrades stay; the
+old versions are still in `/opt/homebrew/Cellar` (`brew list --versions` shows both).
 
 ## How it works
 
