@@ -1,11 +1,11 @@
 use super::super::accessibility_text::cf_type_to_string;
-use super::edit::{EditPlan, confirm_selection, has_line_break, plan_edit};
+use super::edit::{EditPlan, WritePath, choose_write_path, confirm_selection, plan_edit};
 use super::selection::{
     activate_target, can_replace_selected_text, prefix_offset, replace_selected_text, select_range,
-    selected_text, set_selection,
+    selected_text, set_selection, type_text,
 };
 use super::{TextHandler, TextResult, TextTarget};
-use accessibility::attribute::AXUIElementAttributes;
+use accessibility::{attribute::AXUIElementAttributes, ui_element::AXUIElement};
 use core_foundation::{
     base::{CFRange, TCFType},
     string::CFString,
@@ -28,46 +28,50 @@ impl TextHandler for DefaultTextHandler {
     ) -> TextResult<()> {
         let current = self.read_text(target)?;
         let plan = plan_edit(snapshot, &current, span, suggestion).ok_or("stale suggestion")?;
-        match replace_range(target, &current, &plan) {
-            Ok(()) => Ok(()),
-            // Writing AXValue rebuilds the content of web rich-text editors, and they
-            // drop line breaks. Only text without line breaks can take that path.
-            Err(ReplaceError::Unverified(reason)) if !has_line_break(&current) => {
+        if plan.changes_nothing() {
+            return Ok(());
+        }
+        let element = &target.element;
+        let path = choose_write_path(
+            select_planned_range(target.pid, element, &current, &plan),
+            can_replace_selected_text(element),
+            &current,
+        );
+        match path {
+            WritePath::SelectedText((_, range)) => {
+                replace_selected_text(element, &plan.text)?;
+                if let Err(error) = set_selection(element, plan.caret(range.location)) {
+                    eprintln!("Unable to move the caret after the suggestion: {error}");
+                }
+                Ok(())
+            }
+            WritePath::Keyboard((app, _)) => type_text(target.pid, &app, element, &plan.text),
+            WritePath::WholeValue(reason) => {
                 eprintln!("Writing the whole editor value: {reason}");
                 write_value(target, snapshot, span, suggestion)
             }
-            Err(ReplaceError::Unverified(reason)) => {
+            WritePath::Refuse(reason) => {
                 Err(format!("cannot locate the suggestion in multi-line text: {reason}").into())
             }
-            Err(ReplaceError::Failed(error)) => Err(error),
         }
     }
 }
 
-/// Why a range replacement did not happen.
-enum ReplaceError {
-    /// The editor text is unchanged: the range could not be confirmed.
-    Unverified(String),
-    /// The text write itself failed. Another write could apply the edit twice.
-    Failed(Box<dyn std::error::Error>),
-}
-
-/// Selects the suggestion's range, confirms it holds the expected text, and replaces
-/// the selected text. The editor keeps the rest of its content, including line breaks.
-fn replace_range(target: &TextTarget, current: &str, plan: &EditPlan) -> Result<(), ReplaceError> {
-    let unverified = |reason: &dyn std::fmt::Display| ReplaceError::Unverified(reason.to_string());
-    let element = &target.element;
-    if !can_replace_selected_text(element) {
-        return Err(unverified(&"AXSelectedText is not settable"));
-    }
-    activate_target(target.pid).map_err(|error| unverified(&error))?;
-
+/// Brings the editor back to the front, selects the planned range and confirms it
+/// holds the expected text. Changes only the selection, never the text.
+fn select_planned_range(
+    pid: i32,
+    element: &AXUIElement,
+    current: &str,
+    plan: &EditPlan,
+) -> Result<(AXUIElement, CFRange), String> {
+    let app = activate_target(pid).map_err(|error| error.to_string())?;
     let prefix = |n| current.chars().take(n).collect::<String>();
     let confirmed = prefix_offset(element, &prefix(plan.chars.start))
         .zip(prefix_offset(element, &prefix(plan.chars.end)));
     let location = match confirmed {
         Some((start, end)) if end - start == plan.range.length => Some(start),
-        Some(_) => return Err(unverified(&"non-text content inside the range")),
+        Some(_) => return Err("non-text content inside the range".to_owned()),
         // AXStringForRange is missing or disagrees: only the selected text can confirm.
         None => None,
     };
@@ -75,19 +79,13 @@ fn replace_range(target: &TextTarget, current: &str, plan: &EditPlan) -> Result<
         location: location.unwrap_or(plan.range.location),
         length: plan.range.length,
     };
-    select_range(element, range).map_err(|error| unverified(&error))?;
+    select_range(element, range).map_err(|error| error.to_string())?;
     confirm_selection(
         location.is_some(),
         selected_text(element).as_deref(),
         &plan.original,
-    )
-    .map_err(|reason| unverified(&reason))?;
-
-    replace_selected_text(element, &plan.text).map_err(ReplaceError::Failed)?;
-    if let Err(error) = set_selection(element, plan.caret(range.location)) {
-        eprintln!("Unable to move the caret after the suggestion: {error}");
-    }
-    Ok(())
+    )?;
+    Ok((app, range))
 }
 
 /// Applies the suggestion to the snapshot and writes the whole AXValue.

@@ -1,6 +1,6 @@
 use super::super::accessibility_text::cf_type_to_string;
 use super::edit::plan_edit;
-use super::selection::{activate_target, prefix_offset, select_range};
+use super::selection::{activate_target, prefix_offset, select_range, type_text};
 use super::{DefaultTextHandler, TextHandler, TextResult, TextTarget};
 use accessibility::{attribute::AXUIElementAttributes, ui_element::AXUIElement};
 use core_foundation::base::CFRange;
@@ -36,10 +36,6 @@ fn apply_discord_edit(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use super::super::{ax_element_attribute, focused_window_pid::focused_window_pid};
     use accessibility_sys::kAXFocusedUIElementAttribute;
-    use core_graphics::{
-        event::CGEvent,
-        event_source::{CGEventSource, CGEventSourceStateID},
-    };
     let app = activate_target(pid)?;
     if focused_window_pid()? != pid
         || ax_element_attribute(&app, kAXFocusedUIElementAttribute)? != *element
@@ -64,25 +60,5 @@ fn apply_discord_edit(
         return Ok(());
     }
     select_range(element, range)?;
-    if focused_window_pid()? != pid
-        || ax_element_attribute(&app, kAXFocusedUIElementAttribute)? != *element
-    {
-        return Err("editor focus changed".into());
-    }
-    let source =
-        CGEventSource::new(CGEventSourceStateID::Private).map_err(|_| "keyboard unavailable")?;
-    let key = if text.is_empty() { 51 } else { 0 };
-    let event = |down| {
-        CGEvent::new_keyboard_event(source.clone(), key, down)
-            .map_err(|_| "keyboard event unavailable")
-    };
-    let down = event(true)?;
-    let up = event(false)?;
-    if !text.is_empty() {
-        down.set_string(&text);
-        up.set_string(&text);
-    }
-    down.post_to_pid(pid);
-    up.post_to_pid(pid);
-    Ok(())
+    type_text(pid, &app, element, &text)
 }

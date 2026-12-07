@@ -24,6 +24,41 @@ impl EditPlan {
             length: 0,
         }
     }
+
+    /// Returns whether the edit leaves the text as it is (an empty range and no text).
+    pub fn changes_nothing(&self) -> bool {
+        self.range.length == 0 && self.text.is_empty()
+    }
+}
+
+/// How the default handler writes a planned edit.
+#[derive(Debug, PartialEq)]
+pub enum WritePath<T> {
+    /// Replace AXSelectedText in the confirmed selection.
+    SelectedText(T),
+    /// Type the replacement as native keyboard input into the confirmed selection.
+    /// Chromium, and so every Electron app, has no AXSelectedText setter.
+    Keyboard(T),
+    /// Write the whole AXValue. Web rich-text editors rebuild their content from it
+    /// and drop line breaks, so only text without line breaks may take this path.
+    WholeValue(String),
+    /// Do not write: the range is not confirmed and the text has line breaks.
+    Refuse(String),
+}
+
+/// Chooses the write path from the result of selecting and confirming the range,
+/// whether AXSelectedText is settable, and the current editor text.
+pub fn choose_write_path<T>(
+    selected: Result<T, String>,
+    selected_text_settable: bool,
+    current: &str,
+) -> WritePath<T> {
+    match selected {
+        Ok(selection) if selected_text_settable => WritePath::SelectedText(selection),
+        Ok(selection) => WritePath::Keyboard(selection),
+        Err(reason) if has_line_break(current) => WritePath::Refuse(reason),
+        Err(reason) => WritePath::WholeValue(reason),
+    }
 }
 
 /// Maps Harper's character span to the UTF-16 range and text a native editor needs.
@@ -270,6 +305,70 @@ mod tests {
         assert!(confirm_selection(false, Some(""), "").is_err());
         assert!(confirm_selection(false, None, "teh").is_err());
         assert!(confirm_selection(false, None, "").is_err());
+    }
+
+    const MULTI_LINE: [&str; 4] = [
+        "first line\nsecond teh",
+        "first line\r\nsecond teh",
+        "first line\u{2028}second teh",
+        "first line\u{2029}second teh",
+    ];
+
+    #[test]
+    fn confirmed_range_uses_selected_text_when_it_is_settable() {
+        for text in ["one line teh", MULTI_LINE[0]] {
+            assert_eq!(
+                choose_write_path(Ok(()), true, text),
+                WritePath::SelectedText(())
+            );
+        }
+    }
+
+    #[test]
+    fn confirmed_range_is_typed_when_selected_text_is_not_settable() {
+        // Chromium: Conductor, Slack, Linear.
+        for text in ["one line teh", MULTI_LINE[0]] {
+            assert_eq!(
+                choose_write_path(Ok(()), false, text),
+                WritePath::Keyboard(())
+            );
+        }
+    }
+
+    #[test]
+    fn multi_line_text_never_gets_a_whole_value_write() {
+        for text in MULTI_LINE {
+            for settable in [true, false] {
+                let path = choose_write_path::<()>(Err("unconfirmed".to_owned()), settable, text);
+                assert_eq!(
+                    path,
+                    WritePath::Refuse("unconfirmed".to_owned()),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unconfirmed_single_line_text_keeps_the_whole_value_write() {
+        for settable in [true, false] {
+            assert_eq!(
+                choose_write_path::<()>(Err("unconfirmed".to_owned()), settable, "one line teh"),
+                WritePath::WholeValue("unconfirmed".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn only_an_empty_edit_changes_nothing() {
+        let text = "a\nteh b";
+        let span = span_of(text, "teh");
+
+        assert!(plan(text, span, &insert("")).changes_nothing());
+        assert!(plan(text, Span::new(2, 2), &Suggestion::Remove).changes_nothing());
+        assert!(!plan(text, span, &insert(",")).changes_nothing());
+        assert!(!plan(text, span, &Suggestion::Remove).changes_nothing());
+        assert!(!plan(text, span, &replace("")).changes_nothing());
     }
 
     #[test]

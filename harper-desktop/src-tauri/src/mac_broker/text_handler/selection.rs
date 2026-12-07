@@ -145,3 +145,34 @@ pub fn replace_selected_text(element: &AXUIElement, text: &str) -> TextResult<()
     element.set_attribute(&selected_text_attribute(), CFString::new(text).as_CFType())?;
     Ok(())
 }
+
+/// Types `text` into the selection of the focused editor as native keyboard input,
+/// or deletes the selection when `text` is empty. Refuses when `element` of `pid`
+/// is no longer the focused editor: the input would go somewhere else.
+pub fn type_text(pid: i32, app: &AXUIElement, element: &AXUIElement, text: &str) -> TextResult<()> {
+    use core_graphics::{
+        event::CGEvent,
+        event_source::{CGEventSource, CGEventSourceStateID},
+    };
+    if focused_window_pid()? != pid
+        || ax_element_attribute(app, kAXFocusedUIElementAttribute)? != *element
+    {
+        return Err("editor focus changed".into());
+    }
+    let source =
+        CGEventSource::new(CGEventSourceStateID::Private).map_err(|_| "keyboard unavailable")?;
+    let key = if text.is_empty() { 51 } else { 0 };
+    let event = |down| {
+        CGEvent::new_keyboard_event(source.clone(), key, down)
+            .map_err(|_| "keyboard event unavailable")
+    };
+    let down = event(true)?;
+    let up = event(false)?;
+    if !text.is_empty() {
+        down.set_string(text);
+        up.set_string(text);
+    }
+    down.post_to_pid(pid);
+    up.post_to_pid(pid);
+    Ok(())
+}
