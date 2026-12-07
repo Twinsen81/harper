@@ -12,27 +12,53 @@ use std::{
 };
 
 /// How long the text must stay unchanged before the lints at the edit point show.
-pub const TYPING_PAUSE: Duration = Duration::from_millis(400);
+const TYPING_PAUSE: Duration = Duration::from_millis(400);
 
 /// The largest number of inserted or removed chars that counts as typing. A larger change
 /// (a paste, or focus on another field) holds nothing.
 const MAX_TYPING_EDIT_CHARS: usize = 6;
 
-/// The part of a text that changed between an old and a new version. All values are char
+/// The part of a text that changed between an old and a new version. All offsets are char
 /// offsets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TextEdit {
     /// The first changed char. The chars before it are the same in both texts.
-    pub start: usize,
+    start: usize,
     /// The end of the replaced chars in the old text.
-    pub old_end: usize,
+    old_end: usize,
     /// The end of the inserted chars in the new text.
-    pub new_end: usize,
+    new_end: usize,
+    /// All removed and inserted chars are whitespace. The user is between words.
+    only_whitespace: bool,
+    /// Nothing was removed, and all inserted chars separate words (whitespace or
+    /// punctuation). The words before and after the edit do not change.
+    inserts_separator: bool,
+}
+
+/// Returns whether a char ends a word. Apostrophes and hyphens can be inside a word.
+fn is_separator(c: char) -> bool {
+    c.is_whitespace() || (c.is_ascii_punctuation() && c != '\'' && c != '-')
 }
 
 impl TextEdit {
     /// Finds the changed part from the common prefix and the common suffix of both texts.
     pub fn between(old: &str, new: &str) -> Self {
+        let edit = Self::offsets(old, new);
+        let removed = || old.chars().skip(edit.start).take(edit.removed_len());
+        let inserted = || new.chars().skip(edit.start).take(edit.inserted_len());
+
+        Self {
+            only_whitespace: !edit.is_empty()
+                && removed().chain(inserted()).all(char::is_whitespace),
+            inserts_separator: edit.removed_len() == 0
+                && edit.inserted_len() > 0
+                && inserted().all(is_separator),
+            ..edit
+        }
+    }
+
+    /// Finds only the offsets of the changed part.
+    fn offsets(old: &str, new: &str) -> Self {
         let old_len = old.chars().count();
         let new_len = new.chars().count();
 
@@ -53,6 +79,8 @@ impl TextEdit {
             start: prefix,
             old_end: old_len - suffix,
             new_end: new_len - suffix,
+            only_whitespace: false,
+            inserts_separator: false,
         }
     }
 
@@ -69,15 +97,22 @@ impl TextEdit {
     }
 
     /// Moves a span of the old text to the same chars in the new text. Returns `None` when
-    /// the span touches the changed part, because its content is then unknown.
+    /// the span touches the changed part, because its content is then unknown. An inserted
+    /// separator does not change the words next to it, so a span that only touches it stays.
     pub fn map_span(&self, span: Span<char>) -> Option<Span<char>> {
         if self.is_empty() {
             return Some(span);
         }
 
-        if span.end < self.start {
+        let (is_before, is_after) = if self.inserts_separator {
+            (span.end <= self.start, span.start >= self.old_end)
+        } else {
+            (span.end < self.start, span.start > self.old_end)
+        };
+
+        if is_before {
             Some(span)
-        } else if span.start > self.old_end {
+        } else if is_after {
             Some(Span::new(
                 span.start - self.old_end + self.new_end,
                 span.end - self.old_end + self.new_end,
@@ -135,7 +170,10 @@ impl TypingHold {
         }
 
         let edit = TextEdit::between(last_text, text);
-        let is_typing = edit.removed_len() <= MAX_TYPING_EDIT_CHARS
+        // A whitespace-only edit leaves the word. The common prefix can also place it after
+        // a run of equal spaces, at the start of the next word.
+        let is_typing = !edit.only_whitespace
+            && edit.removed_len() <= MAX_TYPING_EDIT_CHARS
             && edit.inserted_len() <= MAX_TYPING_EDIT_CHARS;
 
         self.typing = is_typing.then_some(Typing {
@@ -194,52 +232,47 @@ mod tests {
         now
     }
 
+    /// Returns the start, the old end and the new end of the edit.
+    fn offsets(old: &str, new: &str) -> (usize, usize, usize) {
+        let edit = TextEdit::between(old, new);
+        (edit.start, edit.old_end, edit.new_end)
+    }
+
+    #[test]
+    fn edit_kinds() {
+        let space = TextEdit::between("word next", "word  next");
+        assert!(space.only_whitespace && space.inserts_separator);
+
+        let comma = TextEdit::between("Yesterdy", "Yesterdy,");
+        assert!(!comma.only_whitespace && comma.inserts_separator);
+
+        let deleted_space = TextEdit::between("word  next", "word next");
+        assert!(deleted_space.only_whitespace && !deleted_space.inserts_separator);
+
+        for (old, new) in [("Yest", "Yeste"), ("don", "don'"), ("well", "well-")] {
+            let edit = TextEdit::between(old, new);
+            assert!(!edit.only_whitespace && !edit.inserts_separator, "{new}");
+        }
+    }
+
     #[test]
     fn edit_of_appended_char() {
-        assert_eq!(
-            TextEdit::between("Yest", "Yeste"),
-            TextEdit {
-                start: 4,
-                old_end: 4,
-                new_end: 5
-            }
-        );
+        assert_eq!(offsets("Yest", "Yeste"), (4, 4, 5));
     }
 
     #[test]
     fn edit_of_deleted_char() {
-        assert_eq!(
-            TextEdit::between("Yesterday", "Yesteday"),
-            TextEdit {
-                start: 5,
-                old_end: 6,
-                new_end: 5
-            }
-        );
+        assert_eq!(offsets("Yesterday", "Yesteday"), (5, 6, 5));
     }
 
     #[test]
     fn edit_of_repeated_char_stays_in_bounds() {
-        assert_eq!(
-            TextEdit::between("aa b", "aaa b"),
-            TextEdit {
-                start: 2,
-                old_end: 2,
-                new_end: 3
-            }
-        );
+        assert_eq!(offsets("aa b", "aaa b"), (2, 2, 3));
     }
 
     #[test]
     fn edit_counts_chars_not_bytes() {
-        assert_eq!(
-            TextEdit::between("caf\u{e9} x", "caf\u{e9} xy"),
-            TextEdit {
-                start: 6,
-                old_end: 6,
-                new_end: 7
-            }
-        );
+        assert_eq!(offsets("caf\u{e9} x", "caf\u{e9} xy"), (6, 6, 7));
     }
 
     #[test]
@@ -247,6 +280,24 @@ mod tests {
         let edit = TextEdit::between("teh word", "xx teh word");
 
         assert_eq!(edit.map_span(Span::new(4, 8)), Some(Span::new(7, 11)));
+    }
+
+    #[test]
+    fn map_span_keeps_spans_next_to_an_inserted_separator() {
+        // The common prefix places the new space after the old one, at the start of "next".
+        let edit = TextEdit::between("word next", "word  next");
+        assert_eq!(edit.map_span(Span::new(0, 4)), Some(Span::new(0, 4)));
+        assert_eq!(edit.map_span(Span::new(5, 9)), Some(Span::new(6, 10)));
+
+        let edit = TextEdit::between("Yesterdy", "Yesterdy,");
+        assert_eq!(edit.map_span(Span::new(0, 8)), Some(Span::new(0, 8)));
+    }
+
+    #[test]
+    fn map_span_drops_spans_split_by_an_inserted_separator() {
+        let edit = TextEdit::between("Yesterdy", "Yester dy");
+
+        assert_eq!(edit.map_span(Span::new(0, 8)), None);
     }
 
     #[test]
@@ -332,6 +383,27 @@ mod tests {
 
         hold.hold("Yesteday we", &mut lints, now);
         assert!(spans(&lints).is_empty());
+    }
+
+    #[test]
+    fn space_before_an_existing_space_holds_nothing() {
+        let mut hold = TypingHold::default();
+        let now = type_texts(&mut hold, &["word nxt"]);
+
+        // The user types a space after "word" to insert a new word before "nxt".
+        let mut lints = single_rule(vec![lint_at(6, 9)]);
+        hold.hold("word  nxt", &mut lints, now);
+        assert_eq!(spans(&lints), [(6, 9)]);
+    }
+
+    #[test]
+    fn deleted_space_holds_nothing() {
+        let mut hold = TypingHold::default();
+        let now = type_texts(&mut hold, &["word  nxt"]);
+
+        let mut lints = single_rule(vec![lint_at(5, 8)]);
+        hold.hold("word nxt", &mut lints, now);
+        assert_eq!(spans(&lints), [(5, 8)]);
     }
 
     #[test]

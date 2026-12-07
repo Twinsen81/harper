@@ -162,6 +162,26 @@ mod tests {
     }
 
     #[test]
+    fn cached_lints_before_a_typed_separator_stay() {
+        for separator in [" ", ","] {
+            let mut state = linted("Yesterdy", &[(0, 8)]);
+            let text = format!("Yesterdy{separator}");
+
+            assert_eq!(cached_spans(state.status(&text, DEBOUNCE_MS)), [(0, 8)]);
+        }
+    }
+
+    #[test]
+    fn cached_lints_after_a_typed_space_move() {
+        let mut state = linted("word nxt", &[(5, 8)]);
+
+        assert_eq!(
+            cached_spans(state.status("word  nxt", DEBOUNCE_MS)),
+            [(6, 9)]
+        );
+    }
+
+    #[test]
     fn cached_lints_at_the_edit_are_dropped() {
         let mut state = linted("Yest we", &[(0, 4)]);
 
