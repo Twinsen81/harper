@@ -93,7 +93,7 @@ Settings > General > "AI check (prototype)":
 - **Check with a local language model**: on or off.
 - **Endpoint**: `http://localhost:1234/v1/chat/completions` (LM Studio's default). Any server
   with the OpenAI chat completions API works, for example Ollama or llama.cpp's
-  `llama-server`, but only LM Studio was tested.
+  `llama-server`. LM Studio and Ollama were tested (see "Evaluations").
 - **Model**: the model name in LM Studio, for example `google/gemma-4-12b`. If it is set,
   LM Studio loads the model on the first request. If it is empty, Harper uses the model that
   LM Studio has loaded.
@@ -209,6 +209,41 @@ USER). Do not change other settings on the user's Mac.
 
 Do not push to this repository, and do not open pull requests against
 `Automattic/harper` from this branch.
+
+## Evaluations
+
+The test set has 63 sentences with an error and 71 correct sentences
+(`harper-llm/eval/fixtures/`). Run it with
+`cargo run --release -p harper-llm --example eval -- --model <id> --endpoint <url>`.
+
+### Ollama
+
+Tested in December 2026 with Ollama 0.40.21 (`brew install ollama`) on an M5 Max with 48 GB
+of RAM, against LM Studio's Gemma 4 12B MLX 6-bit in the same session:
+
+| Server and model | Download | Memory | Correct fixes | False positives | Median per batch | Total |
+|---|---|---|---|---|---|---|
+| LM Studio, `google/gemma-4-12b` (MLX 6-bit) | 9.8 GB | about 10 GB | 60 of 63 | 0 of 71 | 3.7-4.1 s | 55-78 s |
+| Ollama, `gemma4:12b-mxfp8` (MLX 8-bit) | 13 GB | 21-22 GB | 61 of 63 | 0 of 71 | 1.7-3.5 s | 31-58 s |
+| Ollama, `gemma4:12b` (MLX 4-bit, nvfp4) | 7.7 GB | 18 GB | 58-59 of 63 | 0 of 71 | 1.5-1.8 s | 22-31 s |
+| Ollama, `gemma4:12b-it-q8_0` (GGUF, llama.cpp) | 12 GB | 13 GB | 59 of 63 | 2 of 71 | 5.0-5.5 s | 76-77 s |
+
+- **Thinking**: `"reasoning_effort": "none"` (Harper's default) turns off Gemma 4's thinking
+  in Ollama's OpenAI-compatible endpoint too. With the field omitted, the model thinks, and 15
+  of 18 batches failed because the thinking used up the output limit. Ollama ignores
+  `"think": false` on this endpoint.
+- **Quality**: Ollama has no 6-bit build. The MLX 8-bit build (`gemma4:12b-mxfp8`) is as good
+  as LM Studio's 6-bit model. The GGUF 8-bit build changed two correct British spellings
+  ("colour", "organised") to American spellings.
+- **Speed**: the MLX builds in Ollama were faster than LM Studio. The GGUF build was slower.
+  Ollama's MLX runner is a preview, and Ollama unloads a model after 5 minutes without
+  requests (`OLLAMA_KEEP_ALIVE` changes this); the next request then loads it again
+  (about 5-7 s).
+- Other agents ran cargo builds during the measurements, so the times vary by up to 2x
+  between runs.
+
+To use Ollama, set the endpoint to `http://localhost:11434/v1/chat/completions` and the model
+to `gemma4:12b-mxfp8`. The install script still sets up LM Studio.
 
 ## How it works
 
