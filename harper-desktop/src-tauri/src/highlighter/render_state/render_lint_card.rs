@@ -108,9 +108,20 @@ pub enum LintCardAction {
     /// When the lint has no suggestions, index `0` is the "No replacements" row.
     HoverSuggestion(usize),
     ApplySuggestion(Suggestion),
+    /// PROTOTYPE: fix all visible errors of the text field.
+    FixAll,
     IgnoreLint,
     AddToDictionary,
     DisableRule,
+}
+
+/// PROTOTYPE: the "Fix all" row of the list card.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FixAllRow {
+    /// The number of underlines in the text field.
+    pub count: usize,
+    /// A "Fix all" request for this text field waits for the LLM.
+    pub working: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -134,7 +145,7 @@ enum ButtonContent<'a> {
 ///
 /// `shown_suggestion` only selects the highlighted row. `tip` is the session's retained decision;
 /// rendering never selects or rotates tips.
-// PROTOTYPE: `is_llm_lint` is the eighth argument.
+// PROTOTYPE: `is_llm_lint` and `fix_all` are the eighth and ninth arguments.
 #[allow(clippy::too_many_arguments)]
 pub fn render_lint_card(
     ui: &mut egui::Ui,
@@ -143,6 +154,7 @@ pub fn render_lint_card(
     is_llm_lint: bool,
     source_text: &str,
     shown_suggestion: Option<usize>,
+    fix_all: Option<FixAllRow>,
     tip: Option<&TipLayout>,
     markdown_cache: &mut CommonMarkCache,
 ) -> (Option<LintCardAction>, PopupLayout) {
@@ -156,6 +168,7 @@ pub fn render_lint_card(
             lint,
             &problem_text,
             shown_suggestion.unwrap_or(0),
+            fix_all,
             tip,
             &mut action,
         );
@@ -237,7 +250,8 @@ fn card_frame(palette: &PopupPalette) -> egui::Frame {
         })
 }
 
-/// Renders the list card: one row for each suggestion, then the footer and optional tip.
+/// Renders the list card: one row for each suggestion, the optional "Fix all" row, then the
+/// footer and optional tip.
 ///
 /// Clicking a row applies its suggestion. Hovering a row reports its index, so the flyout card can
 /// align with it. When the lint has no suggestions, one "No replacements" row takes their place,
@@ -250,6 +264,7 @@ fn render_suggestion_list(
     lint: &Lint,
     problem_text: &str,
     selected: usize,
+    fix_all: Option<FixAllRow>,
     tip: Option<&TipLayout>,
     action: &mut Option<LintCardAction>,
 ) {
@@ -282,6 +297,13 @@ fn render_suggestion_list(
         } else if row.hovered() {
             *action = Some(LintCardAction::HoverSuggestion(index));
         }
+    }
+
+    if let Some(row) = fix_all
+        && fix_all_row(ui, row).clicked()
+        && !row.working
+    {
+        *action = Some(LintCardAction::FixAll);
     }
 
     render_list_footer(ui, action);
@@ -378,6 +400,61 @@ fn suggestion_row(
         response.on_hover_cursor(egui::CursorIcon::PointingHand),
         hover,
     )
+}
+
+/// PROTOTYPE: renders the "Fix all (N)" row below the suggestions, with a divider above it.
+/// While the request waits for the LLM, the row shows "Fixing..." and does not react to hover.
+fn fix_all_row(ui: &mut egui::Ui, row: FixAllRow) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(LIST_WIDTH, ROW_HEIGHT), egui::Sense::click());
+    let palette = PopupPalette::of(ui.ctx());
+
+    if response.hovered() && !row.working {
+        ui.painter()
+            .rect_filled(rect, 0.0, palette.hover_background);
+    }
+    ui.painter().hline(
+        rect.x_range(),
+        rect.top() + DIVIDER_WIDTH / 2.0,
+        egui::Stroke::new(DIVIDER_WIDTH, palette.divider),
+    );
+
+    let (text, hover) = fix_all_label(row);
+    let label = single_line_galley(ui, &text, 13.0, LIST_WIDTH - 20.0);
+    let color = if row.working {
+        palette.muted_text
+    } else {
+        palette.text
+    };
+    paint_text(
+        ui.painter(),
+        rect.left() + 10.0,
+        (rect.top() + DIVIDER_WIDTH + rect.bottom()) / 2.0,
+        label,
+        color,
+    );
+
+    let response = if row.working {
+        response
+    } else {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+    hover_text(response, hover)
+}
+
+/// The label and the hover text of the "Fix all" row.
+fn fix_all_label(row: FixAllRow) -> (String, &'static str) {
+    if row.working {
+        (
+            "Fixing...".to_owned(),
+            "The AI check is checking the sentences with errors",
+        )
+    } else {
+        (
+            format!("Fix all ({})", row.count),
+            "Fix all underlined errors in this text field",
+        )
+    }
 }
 
 /// Renders the list footer: a "Go to Harper settings" row and the close button.
@@ -881,6 +958,7 @@ fn problem_text(lint: &Lint, source_text: &str) -> String {
 }
 
 /// Computes maximum card bounds in the same coordinates as the anchor and owning viewport.
+/// `fix_all_row` adds the height of the "Fix all" row to the list.
 /// The list combines fixed rows with the measured tip height. Markdown can shrink the flyout;
 /// hit-testing therefore uses the returned render bounds, not these layout limits.
 /// `sidebar_position` is the current animated offset. Overflow scrolls within the viewport limits.
@@ -892,6 +970,7 @@ pub fn popup_layout_for_lint(
     rect: &Rect,
     viewport: egui::Rect,
     lint: &Lint,
+    fix_all_row: bool,
     sidebar_position: f32,
     tip_height: f32,
     flyout_height: Option<f32>,
@@ -901,7 +980,7 @@ pub fn popup_layout_for_lint(
         viewport,
         egui::vec2(
             LIST_CARD_WIDTH,
-            list_card_height(row_count(lint), tip_height),
+            list_card_height(row_count(lint) + usize::from(fix_all_row), tip_height),
         ),
         egui::vec2(FLYOUT_CARD_WIDTH, flyout_card_height(flyout_height)),
         sidebar_position,
@@ -977,6 +1056,7 @@ mod tests {
             &anchor,
             viewport(),
             &lint,
+            false,
             FIRST_ROW_OFFSET,
             0.0,
             Some(60.0),
@@ -999,6 +1079,7 @@ mod tests {
             &anchor,
             viewport(),
             &lint,
+            false,
             FIRST_ROW_OFFSET,
             0.0,
             Some(145.0),
@@ -1012,6 +1093,45 @@ mod tests {
     fn list_card_height_counts_rows_and_footer() {
         assert_eq!(list_card_height(1, 0.0), 2.0 + 8.0 + 30.0 + 37.0);
         assert_eq!(list_card_height(3, 0.0), 2.0 + 8.0 + 90.0 + 37.0);
+    }
+
+    #[test]
+    fn fix_all_row_adds_one_row_to_the_list() {
+        let anchor = Rect::new(300.0, 200.0, 30.0, 20.0);
+        let lint = one_suggestion_lint();
+        let layout = |fix_all_row| {
+            popup_layout_for_lint(
+                &anchor,
+                viewport(),
+                &lint,
+                fix_all_row,
+                FIRST_ROW_OFFSET,
+                0.0,
+                None,
+            )
+        };
+
+        assert_eq!(
+            layout(true).list.height(),
+            layout(false).list.height() + ROW_HEIGHT
+        );
+    }
+
+    #[test]
+    fn fix_all_label_shows_the_count_or_the_working_state() {
+        let row = FixAllRow {
+            count: 3,
+            working: false,
+        };
+        assert_eq!(fix_all_label(row).0, "Fix all (3)");
+        assert_eq!(
+            fix_all_label(FixAllRow {
+                working: true,
+                ..row
+            })
+            .0,
+            "Fixing..."
+        );
     }
 
     #[test]

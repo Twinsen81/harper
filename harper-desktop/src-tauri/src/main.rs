@@ -13,6 +13,8 @@ use crate::args::{Args, Command};
 use crate::communication::{Client, ProtocolError};
 use crate::config::{Config, Integration, LlmSettings, OnboardingState};
 use crate::debounce::{DebounceState, DebounceStatus};
+use crate::fix_all::{Choice, LlmState, VisibleLint, choose_fixes, line_edits};
+use crate::highlighter::PendingFixAll;
 use crate::llm_worker::{EditorLlmCheck, LlmWorker, drop_user_dictionary_words, merge_llm_lints};
 use crate::typing_hold::TypingHold;
 use clap::Parser;
@@ -273,6 +275,7 @@ pub fn popup_debug() {
         |_| {},
         || {},
         || {},
+        |_, _| Box::new(|| Some(Vec::new())),
     )
     .unwrap();
     highlighter.run_window_for_each_monitor().unwrap();
@@ -383,6 +386,12 @@ pub fn run_highlighter(has_parent: bool) {
     let refresh_llm_settings = llm_settings.clone();
     let refresh_linter = linter.clone();
     let refresh_llm_worker = llm_worker.clone();
+
+    let fix_llm_settings = llm_settings.clone();
+    let fix_llm_worker = llm_worker.clone();
+    let fix_snapshot = config_snapshot.clone();
+    let fix_dictionary = dictionary.clone();
+    let fix_ignored_lints = ignored_lints.clone();
 
     let lint_text = move |text: &str| {
         let make_document = || {
@@ -538,6 +547,39 @@ pub fn run_highlighter(has_parent: bool) {
         }
     };
 
+    // PROTOTYPE: "Fix all" in the popup. Each poll uses the latest LLM results for the text.
+    let start_fix_all = move |text: &str, visible: Vec<VisibleLint>| -> PendingFixAll {
+        let mut check = fix_llm_worker.borrow().start_fix_all();
+        let text = text.to_owned();
+        let settings = fix_llm_settings.clone();
+        let worker = fix_llm_worker.clone();
+        let snapshot = fix_snapshot.clone();
+        let dictionary = fix_dictionary.clone();
+        let ignored_lints = fix_ignored_lints.clone();
+
+        Box::new(move || {
+            let settings = settings.borrow();
+            let dialect = snapshot.borrow().dialect;
+            let llm = worker.borrow().fix_all_state(
+                &mut check,
+                &settings,
+                dialect,
+                &ignored_lints.borrow(),
+                || Document::new_markdown_default(&text, &*dictionary.borrow()),
+            )?;
+            let llm =
+                without_user_dictionary_words(llm, &text, &snapshot.borrow().mutable_dictionary);
+
+            match choose_fixes(&text, &visible, &llm) {
+                Choice::Wait(missing) => {
+                    worker.borrow().check_now(&settings, dialect, missing);
+                    None
+                }
+                Choice::Ready(fixes) => Some(line_edits(&text, &fixes)),
+            }
+        })
+    };
+
     if let Err(error) = Highlighter::new(
         broker,
         lint_text,
@@ -546,6 +588,7 @@ pub fn run_highlighter(has_parent: bool) {
         disable_rule,
         refresh_config,
         open_settings,
+        start_fix_all,
     )
     .and_then(Highlighter::run_window_for_each_monitor)
     {
@@ -630,6 +673,22 @@ fn add_llm_lints(
 ) {
     let llm_lints = drop_user_dictionary_words(llm_lints, text, user_dictionary);
     merge_llm_lints(organized_lints, llm_lints);
+}
+
+/// PROTOTYPE: removes the LLM lints on user dictionary words for "Fix all", like
+/// [`add_llm_lints`] does for the display.
+fn without_user_dictionary_words(
+    llm: LlmState,
+    text: &str,
+    user_dictionary: &MutableDictionary,
+) -> LlmState {
+    match llm {
+        LlmState::Unavailable => LlmState::Unavailable,
+        LlmState::Available { sentences, lints } => LlmState::Available {
+            sentences,
+            lints: drop_user_dictionary_words(lints, text, user_dictionary),
+        },
+    }
 }
 
 /// Highlighter-local app policy snapshot, replaced on each config poll.
@@ -931,6 +990,33 @@ mod tests {
         );
 
         assert_eq!(linted_words(text, &organized_lints), ["the"]);
+    }
+
+    #[test]
+    fn fix_all_drops_llm_lints_on_user_dictionary_words() {
+        let text = "I met Zorblax at the stor.";
+        let llm_lint = |start, end| Lint {
+            span: harper_core::Span::new(start, end),
+            ..Lint::default()
+        };
+        let mut dictionary = MutableDictionary::new();
+        dictionary.append_word_str("Zorblax", DictWordMetadata::default());
+        let llm = LlmState::Available {
+            sentences: Vec::new(),
+            lints: vec![llm_lint(6, 13), llm_lint(21, 25)],
+        };
+
+        let LlmState::Available { lints, .. } =
+            without_user_dictionary_words(llm, text, &dictionary)
+        else {
+            panic!("the state must stay available");
+        };
+
+        assert_eq!(lints, vec![llm_lint(21, 25)]);
+        assert_eq!(
+            without_user_dictionary_words(LlmState::Unavailable, text, &dictionary),
+            LlmState::Unavailable
+        );
     }
 
     #[tokio::test]
