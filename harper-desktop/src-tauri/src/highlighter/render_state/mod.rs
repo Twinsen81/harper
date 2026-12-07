@@ -1,4 +1,5 @@
 mod draw_highlight;
+mod palette;
 mod popup_layout;
 mod render_lint_card;
 mod tips;
