@@ -2,6 +2,7 @@
 import '../app.css';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { onMount } from 'svelte';
+import { followSystemAppearance } from '$lib/theme';
 
 let isSettings = false;
 let isViewResolved = false;
@@ -14,6 +15,7 @@ function hasSettingsRoute() {
 }
 
 onMount(() => {
+	const stopFollowingAppearance = followSystemAppearance();
 	let currentWindowLabel = '';
 
 	try {
@@ -30,6 +32,7 @@ onMount(() => {
 	}
 
 	return () => {
+		stopFollowingAppearance();
 		document.body.classList.remove('settings-view');
 	};
 });
