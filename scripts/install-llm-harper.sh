@@ -69,9 +69,10 @@ EOF
   # macOS's LibreSSL writes a PKCS#12 file that `security import` can read.
   /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$dir/cert.cnf" \
     -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
+  # The keychain names the key after the file, and shows that name when it asks for access.
   /usr/bin/openssl pkcs12 -export -inkey "$dir/key.pem" -in "$dir/cert.pem" \
-    -name "$signing_identity" -out "$dir/cert.p12" -passout "pass:$pass"
-  security import "$dir/cert.p12" -k "$keychain" -P "$pass" -T /usr/bin/codesign >/dev/null
+    -name "$signing_identity" -out "$dir/$signing_identity.p12" -passout "pass:$pass"
+  security import "$dir/$signing_identity.p12" -k "$keychain" -P "$pass" -T /usr/bin/codesign >/dev/null
   rm -rf "$dir"
 }
 
@@ -109,6 +110,8 @@ if $setup_signing; then
     create_signing_identity
     has_signing_identity || fail "Could not create the signing certificate \"$signing_identity\"."
     echo "Created \"$signing_identity\" in the login keychain."
+    echo "At the first signing, macOS asks whether codesign may use this key. The build waits"
+    echo "for the answer: enter your login password and click \"Always Allow\". It does not ask again."
   fi
 fi
 
