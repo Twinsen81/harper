@@ -42,6 +42,19 @@ pub trait OsBroker {
     /// Grab the position of the user's cursor on the screen.
     fn cursor_position(&self) -> Option<egui::Pos2>;
 
+    /// Gets a count of mouse button presses anywhere on the screen, also the presses that go to
+    /// other apps. Only a change of the count has a meaning; the count can wrap.
+    ///
+    /// `None` means the platform cannot observe clicks outside the overlay.
+    fn mouse_down_count(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether the Escape key is down now, also when another app has the keyboard focus.
+    fn is_escape_key_down(&self) -> bool {
+        false
+    }
+
     /// Whether the OS currently requires the overlay to be hidden.
     /// Implementations may cache platform checks between calls.
     fn should_hide_overlay(&mut self) -> bool;

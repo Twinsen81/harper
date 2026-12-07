@@ -7,6 +7,7 @@ mod appearance;
 mod core_foundation_utilities;
 mod focused_target;
 mod focused_window_pid;
+mod input_state;
 mod screenshot;
 mod text_handler;
 mod window_stability;
@@ -383,6 +384,14 @@ impl OsBroker for MacBroker {
         let location = event.location();
 
         Some(egui::pos2(location.x as f32, location.y as f32))
+    }
+
+    fn mouse_down_count(&self) -> Option<u32> {
+        Some(input_state::mouse_down_count())
+    }
+
+    fn is_escape_key_down(&self) -> bool {
+        input_state::is_escape_key_down()
     }
 
     fn accessibility_permission_status(&self) -> AccessibilityPermissionStatus {
