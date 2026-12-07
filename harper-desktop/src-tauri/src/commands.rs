@@ -4,6 +4,7 @@
 use crate::config::{Config, InstalledWeirpack, LlmSettings, OnboardingState};
 use crate::desktop_updater::{DesktopUpdater, UpdateResult};
 use crate::highlighter_service::HighlighterService;
+use crate::llm_worker::{EditorLint, EditorLlmCheck};
 use crate::os_broker::{AccessibilityPermissionStatus, AppSearchResult, OsBroker};
 use crate::{IntegrationView, PlatformBroker};
 use base64::{Engine as _, engine::general_purpose};
@@ -12,7 +13,7 @@ use harper_core::{
     linting::FlatConfig,
     spell::{Dictionary, MutableDictionary},
 };
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use tauri::ipc::Invoke;
 use tauri::{Emitter, Manager, Runtime, State};
 use tokio::sync::Mutex;
@@ -30,6 +31,7 @@ pub fn application_message_handler<R: Runtime>() -> impl Fn(Invoke<R>) -> bool {
         get_llm_settings,
         set_llm_settings,
         test_llm_connection,
+        get_editor_llm_lints,
         get_auto_update,
         set_auto_update,
         get_current_version,
@@ -245,6 +247,26 @@ async fn test_llm_connection(
         ),
         None => "The model gave no answer.".to_owned(),
     })
+}
+
+/// PROTOTYPE: the LLM lints for one text of the editor window (see [`EditorLlmCheck`]).
+/// `ignored_lints` are the lints that the user ignored in the editor, as exported by harper.js.
+/// Never waits for the LLM, so Harper's own lints in the editor are not delayed.
+#[tauri::command]
+async fn get_editor_llm_lints(
+    text: String,
+    ignored_lints: String,
+    config: State<'_, Arc<Mutex<Config>>>,
+    editor_llm: State<'_, StdMutex<EditorLlmCheck>>,
+) -> Result<Vec<EditorLint>, String> {
+    let editor_ignored =
+        serde_json::from_str::<IgnoredLints>(&ignored_lints).map_err(|error| error.to_string())?;
+    let config = config.lock().await;
+    let mut editor_llm = editor_llm
+        .lock()
+        .map_err(|error| format!("Failed to read the editor LLM state: {error}"))?;
+
+    Ok(editor_llm.lints(&config, &text, editor_ignored))
 }
 
 #[tauri::command]

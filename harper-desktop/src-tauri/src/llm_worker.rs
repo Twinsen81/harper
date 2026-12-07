@@ -1,4 +1,5 @@
-//! PROTOTYPE: runs the local LLM check (see [`harper_llm`]) for the highlighter.
+//! PROTOTYPE: runs the local LLM check (see [`harper_llm`]) for the highlighter and for the
+//! editor window ([`EditorLlmCheck`]).
 //!
 //! The highlighter calls [`LlmWorker::lints`] for each text on each frame. That call never
 //! waits for the LLM:
@@ -16,9 +17,10 @@ use std::time::{Duration, Instant};
 use harper_core::linting::Lint;
 use harper_core::{Dialect, Document, IgnoredLints};
 use harper_llm::{LLM_ORIGIN_TAG, LlmChecker, LlmConfig, batches};
+use serde::Serialize;
 use tokio::runtime::{Builder, Runtime};
 
-use crate::config::LlmSettings;
+use crate::config::{Config, LlmSettings};
 
 /// Shorter sentences are not sent: in chat apps they are mostly greetings and short answers.
 const MIN_SENTENCE_CHARS: usize = 15;
@@ -27,6 +29,10 @@ const MIN_SENTENCE_CHARS: usize = 15;
 const RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// When more texts than this are kept, the old ones are removed.
+///
+/// Limit: the editor window sends each visible paragraph as its own text. With more than
+/// this number of visible non-empty paragraphs, the texts are removed on each lint run, so
+/// no text becomes idle and no LLM check starts.
 const MAX_TEXTS: usize = 64;
 
 pub struct LlmWorker {
@@ -203,11 +209,124 @@ pub fn merge_llm_lints(organized_lints: &mut BTreeMap<String, Vec<Lint>>, llm_li
     }
 }
 
+/// PROTOTYPE: the LLM check of the editor window. The editor lints with harper.js in the web
+/// view, so it gets the LLM lints from the `get_editor_llm_lints` Tauri command, which calls
+/// [`Self::lints`].
+///
+/// It works like the highlighter: the call never waits for the LLM. The editor lints each
+/// text again every second, so the results of a background check show on a later call.
+pub struct EditorLlmCheck {
+    /// Created at the first call with the check on, so that no runtime runs while it is off.
+    worker: Option<LlmWorker>,
+    /// The sorted hashes of the ignored lints of the last call. The worker keeps a lookup
+    /// result until they change.
+    last_ignored: Vec<u64>,
+}
+
+impl EditorLlmCheck {
+    pub fn new() -> Self {
+        Self {
+            worker: None,
+            last_ignored: Vec::new(),
+        }
+    }
+
+    /// Returns the LLM lints for `text` that are ready now, and starts the check of the
+    /// other sentences when the text is idle. The lints that the user ignored in the
+    /// editor (`editor_ignored`) or in another app (the config) are removed.
+    pub fn lints(
+        &mut self,
+        config: &Config,
+        text: &str,
+        editor_ignored: IgnoredLints,
+    ) -> Vec<EditorLint> {
+        if !config.llm.check.enabled {
+            return Vec::new();
+        }
+
+        let worker = self.worker.get_or_insert_with(LlmWorker::new);
+
+        let mut ignored = config.ignored_lints.clone();
+        ignored.append(editor_ignored);
+
+        let fingerprint = sorted_hashes(&ignored);
+        if fingerprint != self.last_ignored {
+            worker.invalidate();
+            self.last_ignored = fingerprint;
+        }
+
+        // Same document as the highlighter, so that the context hashes of ignored lints match.
+        let lints = worker.lints(&config.llm, config.dialect, text, &ignored, || {
+            Document::new_markdown_default(text, &config.create_dictionary())
+        });
+
+        let source: Vec<char> = text.chars().collect();
+        lints
+            .into_iter()
+            .map(|lint| EditorLint::new(lint, &source))
+            .collect()
+    }
+}
+
+/// The context hashes of `ignored`, sorted. The serialized order of an `IgnoredLints` is not
+/// stable: each new instance (for example, each deserialized one) has a random hash seed.
+fn sorted_hashes(ignored: &IgnoredLints) -> Vec<u64> {
+    let mut hashes: Vec<u64> = serde_json::to_value(ignored)
+        .ok()
+        .and_then(|value| {
+            value["context_hashes"]
+                .as_array()
+                .map(|hashes| hashes.iter().filter_map(|hash| hash.as_u64()).collect())
+        })
+        .unwrap_or_default();
+    hashes.sort_unstable();
+    hashes
+}
+
+/// An LLM lint in the JSON format of a harper.js `Lint` (`Lint.from_json` in harper-wasm).
+#[derive(Debug, Serialize)]
+pub struct EditorLint {
+    inner: Lint,
+    /// Like JavaScript string indices, the span counts UTF-16 code units, not characters.
+    span: Utf16Span,
+    problem_text: String,
+    language: &'static str,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct Utf16Span {
+    start: usize,
+    end: usize,
+}
+
+impl EditorLint {
+    fn new(lint: Lint, source: &[char]) -> Self {
+        let utf16_index = |char_index: usize| -> usize {
+            source[..char_index].iter().map(|c| c.len_utf16()).sum()
+        };
+
+        Self {
+            span: Utf16Span {
+                start: utf16_index(lint.span.start),
+                end: utf16_index(lint.span.end),
+            },
+            problem_text: lint.span.get_content_string(source),
+            // The editor and the document above parse the text as Markdown.
+            language: "Markdown",
+            inner: lint,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use harper_core::Span;
+    use harper_core::linting::Suggestion;
 
     use super::*;
 
@@ -319,5 +438,206 @@ mod tests {
         );
 
         assert!(worker.texts[text].missing.is_empty());
+    }
+
+    /// Reads one HTTP request (headers and body).
+    fn read_request(stream: &mut TcpStream) {
+        let mut data = Vec::new();
+        let mut buffer = [0; 4096];
+
+        loop {
+            let read = stream.read(&mut buffer).unwrap();
+            data.extend_from_slice(&buffer[..read]);
+            let text = String::from_utf8_lossy(&data);
+
+            if let Some(header_end) = text.find("\r\n\r\n") {
+                let length: usize = text[..header_end]
+                    .lines()
+                    .find_map(|line| {
+                        line.to_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|value| value.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                if data.len() >= header_end + 4 + length {
+                    return;
+                }
+            }
+            if read == 0 {
+                return;
+            }
+        }
+    }
+
+    /// Starts an HTTP server that answers each request with a completion that corrects the
+    /// first sentence to `corrected`. Returns the endpoint and the number of received requests.
+    fn mock_server(corrected: &str) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let fixes = serde_json::json!({ "fixes": [
+            { "id": 1, "text": corrected, "kind": "grammar", "why": "Past tense." }
+        ] });
+        let body =
+            serde_json::json!({ "choices": [{ "message": { "content": fixes.to_string() } }] })
+                .to_string();
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let received = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                read_request(&mut stream);
+                received.fetch_add(1, Ordering::SeqCst);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+
+        (endpoint, requests)
+    }
+
+    fn editor_config(enabled: bool, endpoint: String) -> Config {
+        let mut config = Config::new();
+        config.dialect = Dialect::American;
+        config.llm.check.enabled = enabled;
+        config.llm.check.endpoint = endpoint;
+        config.llm.check.timeout_ms = 5_000;
+        config.llm.idle_ms = 0;
+        config
+    }
+
+    /// Calls [`EditorLlmCheck::lints`] like the editor does, until the background check
+    /// gives lints (at most five seconds).
+    fn lints_after_check(
+        check: &mut EditorLlmCheck,
+        config: &Config,
+        text: &str,
+    ) -> Vec<EditorLint> {
+        let started = Instant::now();
+
+        loop {
+            let lints = check.lints(config, text, IgnoredLints::new());
+            if !lints.is_empty() || started.elapsed() > Duration::from_secs(5) {
+                return lints;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn editor_check_returns_the_llm_lint_of_an_idle_text() {
+        let text = "Yesterday we go to the office.";
+        let (endpoint, requests) = mock_server("Yesterday we went to the office.");
+        let config = editor_config(true, endpoint);
+        let mut check = EditorLlmCheck::new();
+
+        let lints = lints_after_check(&mut check, &config, text);
+
+        assert_eq!(lints.len(), 1);
+        assert_eq!(lints[0].problem_text, "go");
+        assert_eq!(lints[0].span, Utf16Span { start: 13, end: 15 });
+        assert_eq!(
+            lints[0].inner.suggestions,
+            vec![Suggestion::ReplaceWith("went".chars().collect())]
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        let json = serde_json::to_value(&lints[0]).unwrap();
+        assert_eq!(json["language"], "Markdown");
+        assert_eq!(json["span"], serde_json::json!({ "start": 13, "end": 15 }));
+        assert_eq!(json["inner"]["message"], "[LLM] Past tense.");
+    }
+
+    #[test]
+    fn editor_check_hides_ignored_lints() {
+        let text = "Yesterday we go to the office.";
+        let (endpoint, _) = mock_server("Yesterday we went to the office.");
+        let mut config = editor_config(true, endpoint);
+        let mut check = EditorLlmCheck::new();
+        let lints = lints_after_check(&mut check, &config, text);
+        assert_eq!(lints.len(), 1);
+
+        let mut ignored = IgnoredLints::new();
+        ignored.ignore_lint(
+            &lints[0].inner,
+            &Document::new_markdown_default(text, &config.create_dictionary()),
+        );
+
+        // Ignored in the editor.
+        assert!(check.lints(&config, text, ignored.clone()).is_empty());
+        assert_eq!(check.lints(&config, text, IgnoredLints::new()).len(), 1);
+
+        // Ignored in another app.
+        config.ignored_lints = ignored;
+        assert!(check.lints(&config, text, IgnoredLints::new()).is_empty());
+    }
+
+    #[test]
+    fn editor_check_keeps_the_lookup_with_several_ignored_lints() {
+        let mut ignored = IgnoredLints::new();
+        // Large values like real context hashes, so that the hash set order is not trivial.
+        for index in 1..=8_u64 {
+            ignored.ignore_hash(index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+        // The command gets this JSON from harper.js and deserializes it on each call.
+        let json = serde_json::to_string(&ignored).unwrap();
+        // Nothing listens on port 9 (discard), and the text never becomes idle.
+        let mut config = editor_config(true, "http://127.0.0.1:9/v1/chat/completions".into());
+        config.llm.idle_ms = 60_000;
+        let mut check = EditorLlmCheck::new();
+        let text = "Yesterday we go to the office.";
+
+        for _ in 0..10 {
+            check.lints(&config, text, serde_json::from_str(&json).unwrap());
+        }
+        assert_eq!(check.worker.as_ref().unwrap().ignored_epoch, 1);
+
+        ignored.ignore_hash(9);
+        check.lints(&config, text, ignored);
+        assert_eq!(check.worker.as_ref().unwrap().ignored_epoch, 2);
+    }
+
+    #[test]
+    fn editor_check_sends_nothing_when_the_check_is_off() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let config = editor_config(
+            false,
+            format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            ),
+        );
+        let mut check = EditorLlmCheck::new();
+
+        for _ in 0..3 {
+            let lints = check.lints(
+                &config,
+                "Yesterday we go to the office.",
+                IgnoredLints::new(),
+            );
+            assert!(lints.is_empty());
+        }
+
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(listener.accept().is_err());
+        // No runtime was started.
+        assert!(check.worker.is_none());
+    }
+
+    #[test]
+    fn editor_lint_span_counts_utf16_code_units() {
+        let source: Vec<char> = "\u{1F600} we go".chars().collect();
+
+        let editor_lint = EditorLint::new(lint(5, 7), &source);
+
+        assert_eq!(editor_lint.problem_text, "go");
+        assert_eq!(editor_lint.span, Utf16Span { start: 6, end: 8 });
     }
 }
