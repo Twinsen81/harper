@@ -693,8 +693,7 @@ fn render_lint_message(
     lint_kind: LintKind,
 ) {
     ui.scope(|ui| {
-        let [r, g, b, _] = lint_kind_color32(lint_kind).to_array();
-        let text_color = PopupPalette::of(ui.ctx()).muted_text;
+        let palette = PopupPalette::of(ui.ctx());
         let style = ui.style_mut();
         style
             .text_styles
@@ -703,8 +702,8 @@ fn render_lint_message(
             .text_styles
             .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.0));
         style.spacing.item_spacing = egui::vec2(0.0, 3.0);
-        style.visuals.override_text_color = Some(text_color);
-        style.visuals.code_bg_color = egui::Color32::from_rgba_unmultiplied(r, g, b, 40);
+        style.visuals.override_text_color = Some(palette.muted_text);
+        style.visuals.code_bg_color = palette.code_background(lint_kind_color32(lint_kind));
 
         CommonMarkViewer::new()
             .default_width(Some(ui.available_width() as usize))

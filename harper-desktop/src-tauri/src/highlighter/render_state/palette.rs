@@ -2,8 +2,19 @@
 
 /// The colors of the suggestion popup cards and their tooltips.
 ///
-/// The light set copies the Chrome extension's popup. The dark set copies the extension's
-/// `prefers-color-scheme: dark` styles. The lint kind colors are the same in both sets.
+/// The light set copies the Chrome extension's popup. The dark set follows the extension's
+/// `prefers-color-scheme: dark` styles, with these deliberate differences:
+///
+/// - Both buttons use one text color, `#e6edf3`. The extension uses `#ffffff` on Dismiss and
+///   `#c9d1d9` on the other buttons.
+/// - The tip body uses the muted text color, `#8b949e`, as the light set does. The extension uses
+///   `#9aa4af`.
+/// - The subtle text is `#7d8590`, darker than the extension's `#8b949e`, so the disable row still
+///   changes color on hover. It keeps a contrast of at least 4.5:1.
+/// - Inline code keeps the lint color tint of the light set, with a lower alpha, instead of the
+///   extension's `#1f2d3d`.
+///
+/// The lint kind colors are the same in both sets.
 #[derive(Debug, PartialEq)]
 pub struct PopupPalette {
     pub tip_background: egui::Color32,
@@ -21,6 +32,8 @@ pub struct PopupPalette {
     pub button_text: egui::Color32,
     /// Scales a button's fill on hover, like the CSS `brightness()` filter.
     pub button_hover_brightness: f32,
+    /// The alpha of the lint color behind inline code in the lint message.
+    pub code_background_alpha: u8,
 }
 
 pub const LIGHT: PopupPalette = PopupPalette {
@@ -37,6 +50,7 @@ pub const LIGHT: PopupPalette = PopupPalette {
     button_background: egui::Color32::from_rgb(0xef, 0xef, 0xef),
     button_text: egui::Color32::from_rgb(0x00, 0x00, 0x00),
     button_hover_brightness: 0.92,
+    code_background_alpha: 40,
 };
 
 pub const DARK: PopupPalette = PopupPalette {
@@ -53,6 +67,8 @@ pub const DARK: PopupPalette = PopupPalette {
     button_background: egui::Color32::from_rgb(0x21, 0x26, 0x2d),
     button_text: egui::Color32::from_rgb(0xe6, 0xed, 0xf3),
     button_hover_brightness: 1.15,
+    // At 40, muted text on the yellow tint of Style lints is only 4.36:1.
+    code_background_alpha: 28,
 };
 
 impl PopupPalette {
@@ -73,6 +89,13 @@ impl PopupPalette {
     pub fn hovered_button(&self, fill: egui::Color32) -> egui::Color32 {
         brightness(fill, self.button_hover_brightness)
     }
+
+    /// Gets the background of inline code in the message of a lint with the color `lint_color`.
+    pub fn code_background(&self, lint_color: egui::Color32) -> egui::Color32 {
+        let [r, g, b, _] = lint_color.to_array();
+
+        egui::Color32::from_rgba_unmultiplied(r, g, b, self.code_background_alpha)
+    }
 }
 
 /// Scales a color's channels, like the CSS `brightness()` filter.
@@ -85,6 +108,9 @@ fn brightness(color: egui::Color32, factor: f32) -> egui::Color32 {
 
 #[cfg(test)]
 mod tests {
+    use harper_core::linting::LintKind;
+
+    use super::super::lint_kind_color32;
     use super::*;
 
     /// The WCAG 2 minimum contrast ratio for normal text.
@@ -199,6 +225,76 @@ mod tests {
                     &format!("muted text on {name}"),
                     palette.muted_text,
                     background,
+                    TEXT_CONTRAST,
+                );
+            }
+        }
+    }
+
+    /// Every lint kind. The match fails to compile when Harper adds a kind, so the list stays
+    /// complete.
+    fn all_lint_kinds() -> [LintKind; 21] {
+        match LintKind::default() {
+            LintKind::Agreement
+            | LintKind::BoundaryError
+            | LintKind::Capitalization
+            | LintKind::Eggcorn
+            | LintKind::Enhancement
+            | LintKind::Formatting
+            | LintKind::Grammar
+            | LintKind::Malapropism
+            | LintKind::Miscellaneous
+            | LintKind::Nonstandard
+            | LintKind::Punctuation
+            | LintKind::Readability
+            | LintKind::Redundancy
+            | LintKind::Regionalism
+            | LintKind::Repetition
+            | LintKind::Spelling
+            | LintKind::Style
+            | LintKind::Typo
+            | LintKind::Usage
+            | LintKind::WordChoice
+            | LintKind::WordOrder => {}
+        }
+
+        [
+            LintKind::Agreement,
+            LintKind::BoundaryError,
+            LintKind::Capitalization,
+            LintKind::Eggcorn,
+            LintKind::Enhancement,
+            LintKind::Formatting,
+            LintKind::Grammar,
+            LintKind::Malapropism,
+            LintKind::Miscellaneous,
+            LintKind::Nonstandard,
+            LintKind::Punctuation,
+            LintKind::Readability,
+            LintKind::Redundancy,
+            LintKind::Regionalism,
+            LintKind::Repetition,
+            LintKind::Spelling,
+            LintKind::Style,
+            LintKind::Typo,
+            LintKind::Usage,
+            LintKind::WordChoice,
+            LintKind::WordOrder,
+        ]
+    }
+
+    #[test]
+    fn inline_code_is_readable_for_every_lint_kind_in_both_palettes() {
+        for palette in [&LIGHT, &DARK] {
+            for lint_kind in all_lint_kinds() {
+                let code_background = over(
+                    palette.code_background(lint_kind_color32(lint_kind)),
+                    palette.popup_background,
+                );
+                assert_contrast(
+                    &format!("muted text on {lint_kind:?} inline code"),
+                    palette.muted_text,
+                    code_background,
                     TEXT_CONTRAST,
                 );
             }
