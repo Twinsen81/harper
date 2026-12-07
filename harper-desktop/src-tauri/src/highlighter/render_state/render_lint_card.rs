@@ -866,12 +866,17 @@ fn problem_text(lint: &Lint, source_text: &str) -> String {
 /// The list combines fixed rows with the measured tip height. Markdown can shrink the flyout;
 /// hit-testing therefore uses the returned render bounds, not these layout limits.
 /// `sidebar_position` is the current animated offset. Overflow scrolls within the viewport limits.
+///
+/// `flyout_height` is the flyout card's drawn height from the previous frame of the same popup, or
+/// `None` before its first frame. The layout places the flyout with this height, so a short card
+/// near the viewport bottom is not moved up as if it were [`CARD_HEIGHT`] tall.
 pub fn popup_layout_for_lint(
     rect: &Rect,
     viewport: egui::Rect,
     lint: &Lint,
     sidebar_position: f32,
     tip_height: f32,
+    flyout_height: Option<f32>,
 ) -> PopupLayout {
     popup_layout(
         rect,
@@ -880,9 +885,15 @@ pub fn popup_layout_for_lint(
             LIST_CARD_WIDTH,
             list_card_height(row_count(lint), tip_height),
         ),
-        egui::vec2(FLYOUT_CARD_WIDTH, CARD_HEIGHT),
+        egui::vec2(FLYOUT_CARD_WIDTH, flyout_card_height(flyout_height)),
         sidebar_position,
     )
+}
+
+/// Gets the flyout height for the layout: the drawn height capped at [`CARD_HEIGHT`], or
+/// [`CARD_HEIGHT`] before the first frame.
+fn flyout_card_height(drawn_height: Option<f32>) -> f32 {
+    drawn_height.map_or(CARD_HEIGHT, |height| height.min(CARD_HEIGHT))
 }
 
 /// Computes the sidebar position that aligns the flyout card with the row at `shown_suggestion`.
@@ -927,6 +938,65 @@ fn brightness(color: egui::Color32, factor: f32) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn viewport() -> egui::Rect {
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1512.0, 982.0))
+    }
+
+    fn one_suggestion_lint() -> Lint {
+        Lint {
+            suggestions: vec![Suggestion::ReplaceWith("went".chars().collect())],
+            ..Lint::default()
+        }
+    }
+
+    #[test]
+    fn flyout_card_height_uses_drawn_height() {
+        assert_eq!(flyout_card_height(None), CARD_HEIGHT);
+        assert_eq!(flyout_card_height(Some(145.0)), 145.0);
+        assert_eq!(flyout_card_height(Some(900.0)), CARD_HEIGHT);
+    }
+
+    #[test]
+    fn short_drawn_flyout_near_viewport_bottom_stays_next_to_list() {
+        // A word in a chat's message field, near the bottom of the screen.
+        let anchor = Rect::new(300.0, 940.0, 30.0, 20.0);
+        let lint = one_suggestion_lint();
+
+        let layout = popup_layout_for_lint(
+            &anchor,
+            viewport(),
+            &lint,
+            FIRST_ROW_OFFSET,
+            0.0,
+            Some(60.0),
+        );
+
+        assert!(
+            layout.list.bottom() <= 940.0,
+            "the list opens above the word"
+        );
+        assert_eq!(layout.flyout.top(), layout.list.top() + FIRST_ROW_OFFSET);
+        assert_eq!(layout.flyout.height(), 60.0);
+    }
+
+    #[test]
+    fn tall_drawn_flyout_of_flipped_popup_ends_at_list_bottom() {
+        let anchor = Rect::new(300.0, 940.0, 30.0, 20.0);
+        let lint = one_suggestion_lint();
+
+        let layout = popup_layout_for_lint(
+            &anchor,
+            viewport(),
+            &lint,
+            FIRST_ROW_OFFSET,
+            0.0,
+            Some(145.0),
+        );
+
+        assert_eq!(layout.flyout.bottom(), layout.list.bottom());
+        assert_eq!(layout.flyout.height(), 145.0);
+    }
 
     #[test]
     fn list_card_height_counts_rows_and_footer() {
