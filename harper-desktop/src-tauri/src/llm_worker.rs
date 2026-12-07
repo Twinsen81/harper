@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use harper_core::linting::Lint;
+use harper_core::spell::{Dictionary, MutableDictionary};
 use harper_core::{Dialect, Document, IgnoredLints};
 use harper_llm::{LLM_ORIGIN_TAG, LlmChecker, LlmConfig, batches};
 use serde::Serialize;
@@ -209,6 +210,32 @@ pub fn merge_llm_lints(organized_lints: &mut BTreeMap<String, Vec<Lint>>, llm_li
     }
 }
 
+/// Removes the LLM lints on a word of the user dictionary. The LLM can change the spelling of a
+/// word that Harper does not know. Harper's spelling lint on that word hides the LLM lint (see
+/// [`merge_llm_lints`]), but only until the user adds the word to the dictionary.
+pub fn drop_user_dictionary_words(
+    llm_lints: Vec<Lint>,
+    text: &str,
+    user_dictionary: &MutableDictionary,
+) -> Vec<Lint> {
+    if llm_lints.is_empty() {
+        return llm_lints;
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    llm_lints
+        .into_iter()
+        .filter(|lint| {
+            let Some(content) = lint.span.try_get_content(&chars) else {
+                return true;
+            };
+            let content: String = content.iter().collect();
+            let word = content.trim();
+            word.is_empty() || !user_dictionary.contains_word_str(word)
+        })
+        .collect()
+}
+
 /// PROTOTYPE: the LLM check of the editor window. The editor lints with harper.js in the web
 /// view, so it gets the LLM lints from the `get_editor_llm_lints` Tauri command, which calls
 /// [`Self::lints`].
@@ -344,6 +371,35 @@ mod tests {
         settings.check.endpoint = "http://127.0.0.1:9/v1/chat/completions".to_owned();
         settings.idle_ms = 60_000;
         settings
+    }
+
+    fn user_dictionary(words: &[&str]) -> MutableDictionary {
+        let mut dictionary = MutableDictionary::new();
+        for word in words {
+            dictionary.append_word_str(word, harper_core::DictWordMetadata::default());
+        }
+        dictionary
+    }
+
+    #[test]
+    fn llm_lints_on_user_dictionary_words_are_dropped() {
+        let text = "I met Zorblax and Zorblax today.";
+        let lints = vec![lint(6, 13), lint(18, 25), lint(26, 31)];
+
+        let kept = drop_user_dictionary_words(lints, text, &user_dictionary(&["Zorblax"]));
+
+        let spans: Vec<_> = kept.iter().map(|lint| lint.span).collect();
+        assert_eq!(spans, [Span::new(26, 31)]);
+    }
+
+    #[test]
+    fn llm_lints_on_other_words_stay() {
+        let text = "I met Zorblax today.";
+        let lints = vec![lint(6, 13), lint(0, 13)];
+
+        let kept = drop_user_dictionary_words(lints, text, &user_dictionary(&["Quintor"]));
+
+        assert_eq!(kept.len(), 2);
     }
 
     #[test]
