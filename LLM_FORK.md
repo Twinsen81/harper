@@ -271,6 +271,68 @@ The models of this test are kept on the test Mac: `gemma4:12b-mxfp8` (13 GB), `g
 the server and run `ollama rm gemma4:12b gemma4:12b-mxfp8 gemma4:12b-it-q8_0`, or delete
 `~/.ollama/models` without the server. Then `brew uninstall ollama` removes Ollama.
 
+### LanguageTool
+
+Tested in December 2026 with LanguageTool 6.8 (`brew install languagetool`, which also
+installs OpenJDK 17.0.21.1 and other dependencies, see below) on the same Mac, as a separate
+local server:
+`JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home languagetool-server --config /opt/homebrew/etc/languagetool/server.properties --port 8081`.
+The `languagetool-server` script uses `$JAVA_HOME` if it is set, so set it to Homebrew's
+OpenJDK 17 to run the same Java as this test. The config file is empty, so the server ran
+without the n-gram data and without fastText. The requests used the default level (not `picky`).
+Run the test with `cargo run --release -p harper-llm --example eval -- --languagetool`. It sends
+each item as plain text to `http://localhost:8081/v2/check` with `language=en-US` (one request
+per item) and applies the first replacement of each match. Nothing from LanguageTool is in
+the repository.
+
+| Checker | Correct fixes | Wrong fixes | False positives | Precision | Recall | Harper or checker | Time |
+|---|---|---|---|---|---|---|---|
+| LanguageTool 6.8, en-US | 30 of 63 | 4 | 4 of 71 | 78.9% | 47.6% | 54.0% | 6.1-8.4 ms median per item |
+| LM Studio, `google/gemma-4-12b` (from the Ollama test) | 60 of 63 | 0 | 0 of 71 | 100% | 95.2% | 96.8% | 3.7-4.1 s median per batch of 8 |
+
+- **Quality**: LanguageTool found 30 of the 63 errors. Harper flags 22; Harper or LanguageTool
+  together flag 34 (54.0%), so LanguageTool adds 12 errors to Harper's rules. Gemma 4 12B
+  together with Harper flags 61 (96.8%). The four runs gave the same result for every item.
+- **False positives**: "colour" and "organised, centre" (British spellings, with `en-US`),
+  "we was right" inside a quotation, and "backoff" changed to "back off".
+- **Wrong fixes**: two come from Markdown, because the test sends the Markdown items as plain
+  text (`pnpm` in inline code became `ppm`, and a `$...$` formula was changed). LanguageTool's
+  annotated text input (the `data` parameter, which can mark Markdown as markup) was not
+  tested. The other two
+  are "They was" changed to "They are" (the sentence needs "were") and "we studying" changed
+  to "we're studying" with "cafe" changed to "café".
+- **By error type** (the `type` field of the fixtures): agreement 5 of 14 fixed, tense 1 of 7,
+  missing word 1 of 5, comma splice and run-on 0 of 4, wrong word 6 of 10 (missed:
+  their/they're, weather/whether, principle/principal, compliment/complement), verb form 4 of 5,
+  extra word 1 of 2, Markdown 3 of 7. All 9 errors of the types repeated word, pronoun, preposition, comparative
+  and article were fixed.
+- **Speed**: 140 requests took 0.9-3.0 s in total. The first request after a server start took
+  1.7 s (measured once, in the first `-Xmx512m` run). The first request of a run on a server
+  that had already answered took 11-23 ms.
+- **Memory**: the resident memory (RSS, `ps -o rss= -p <pid>`) of the Java process. With the
+  default heap limit (no `-Xmx`; Java set the limit to 1/4 of the RAM, 12 GiB on this Mac):
+  896 MiB after two test runs. With `JDK_JAVA_OPTIONS=-Xmx512m`: 433 MiB after the start and
+  717 MiB after two test runs, with the same results. Smaller limits were not tested.
+- **N-gram data**: not tested. The base result is far below the LLM, so the 8 GB download was
+  not used. The n-gram data targets confusions such as their/they're; its effect on this test
+  was not measured.
+
+LanguageTool is fast and small, but on this test it finds about half of the errors that
+Gemma 4 12B finds and it changes correct sentences. It is not integrated into Harper.
+
+`brew install languagetool` changed more than LanguageTool. It newly installed `openjdk@17`
+17.0.21.1, `harfbuzz` 15.2.0, `graphite2` 1.3.15 and `icu4c@79` 79.1 (85 MB) as dependencies.
+It also upgraded `little-cms2` 2.19.1 to 2.20, `brotli` 1.2.0 to 1.2.1, `freetype` 2.14.3 to
+2.15.0, `libunistring` 1.4.2 to 1.5, `fontconfig` 2.18.3 to 2.18.4, `xorgproto` 2025.1 to
+2026.1, `libx11` 1.8.13 to 1.8.14, `libxrender` 0.9.12 to 0.9.13, `cairo` 1.18.4 to 1.18.6 and
+`jpeg-turbo` 3.2.0 to 3.2.1. To remove LanguageTool: `brew uninstall languagetool`. Homebrew
+7 (7.0.19 on the test Mac) removes unused dependencies on uninstall unless
+`HOMEBREW_NO_AUTOREMOVE` is set (`Library/Homebrew/cmd/uninstall.rb`). On the test Mac,
+`brew uses --installed` shows that only `languagetool` and `openjdk@17` use the four new
+dependencies, so the uninstall also removes `openjdk@17`, `harfbuzz`, `graphite2` and
+`icu4c@79` (this was not run). Set `HOMEBREW_NO_AUTOREMOVE=1` to keep them. The upgrades stay;
+the old versions are still in `/opt/homebrew/Cellar` (`brew list --versions` shows both).
+
 ## How it works
 
 See `harper-llm/README.md`. In short: sentences go to the model in batches. The model returns

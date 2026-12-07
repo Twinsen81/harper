@@ -67,6 +67,10 @@ With prompt version 2 (Margin's rule "do not fix spelling"):
 | Qwen 3.8 27B | 95.1% | 92.1% | 1 of 71 | 7.3 s |
 | Gemma 4 E4B | 90.7% | 77.8% | 2 of 71 | 2.7 s |
 
+With `--languagetool`, the `eval` example scores a local LanguageTool server
+(`http://localhost:8081/v2/check`, change it with `--endpoint`) on the same fixtures instead of the LLM.
+See "Evaluations" in `LLM_FORK.md` for the result.
+
 The `check` example sends the sentences given as arguments and prints the raw answer:
 
 ```sh
