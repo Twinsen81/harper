@@ -153,6 +153,83 @@ impl RepaintSchedule {
     }
 }
 
+/// The last value of a polled input state, such as a click count or a key state, to find changes
+/// between two polls.
+struct PolledInput<T> {
+    last: Option<T>,
+}
+
+impl<T: Copy + PartialEq> PolledInput<T> {
+    fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// Stores `value` and tells whether it differs from the stored value of the previous poll.
+    ///
+    /// The first value after `new` or `forget` is only a baseline, so input from before that poll
+    /// is not reported. `None` means the value is unknown and also clears the baseline. Values are
+    /// compared for inequality only, so a counter that wraps still reports a change.
+    fn changed(&mut self, value: Option<T>) -> bool {
+        let changed = self.last.zip(value).is_some_and(|(last, now)| last != now);
+        self.last = value;
+        changed
+    }
+
+    /// Clears the baseline, for example while overlays are paused and input must be ignored.
+    fn forget(&mut self) {
+        self.last = None;
+    }
+}
+
+/// The input state that the OS broker reports in one poll.
+#[derive(Debug, Clone, Copy)]
+struct InputSample {
+    mouse_down_count: Option<u32>,
+    escape_down: bool,
+    cursor: Option<egui::Pos2>,
+}
+
+/// Finds clicks and Escape presses that go to other apps, between two polls.
+struct OutsideInput {
+    /// Mouse button presses anywhere on the screen, to close the popup after a click outside it.
+    mouse_downs: PolledInput<u32>,
+    /// The Escape key state, to close the popup when the key goes down.
+    escape_key: PolledInput<bool>,
+}
+
+impl OutsideInput {
+    fn new() -> Self {
+        Self {
+            mouse_downs: PolledInput::new(),
+            escape_key: PolledInput::new(),
+        }
+    }
+
+    /// Stores the input of one poll and tells whether the popup must close.
+    ///
+    /// `sample` is `None` while the overlays are paused: input then must not close a popup after
+    /// the pause, so the baselines are cleared. The popup closes when one is open and Escape went
+    /// down, or when a mouse button went down and `click_closes_popup` accepts the cursor position.
+    fn closes_popup(
+        &mut self,
+        sample: Option<InputSample>,
+        has_popup: bool,
+        click_closes_popup: impl FnOnce(egui::Pos2) -> bool,
+    ) -> bool {
+        let Some(sample) = sample else {
+            self.mouse_downs.forget();
+            self.escape_key.forget();
+            return false;
+        };
+
+        let clicked = self.mouse_downs.changed(sample.mouse_down_count);
+        let escape_pressed =
+            self.escape_key.changed(Some(sample.escape_down)) && sample.escape_down;
+
+        has_popup && (escape_pressed || (clicked && sample.cursor.is_some_and(click_closes_popup)))
+    }
+}
+
 struct WindowManagerApp {
     windows: Vec<Window>,
     render_state: RenderState,
@@ -164,6 +241,8 @@ struct WindowManagerApp {
     refresh_config: RefreshConfig,
     hovered_lint: Option<usize>,
     cursor_hittest_enabled: bool,
+    /// Clicks and Escape presses outside the popup, which close it.
+    outside_input: OutsideInput,
     occluded_windows: HashSet<WindowId>,
     overlays_paused: bool,
     overlays_hidden: bool,
@@ -197,6 +276,7 @@ impl WindowManagerApp {
             refresh_config: callbacks.refresh_config,
             hovered_lint: None,
             cursor_hittest_enabled: false,
+            outside_input: OutsideInput::new(),
             occluded_windows: HashSet::new(),
             overlays_paused: false,
             overlays_hidden: false,
@@ -319,6 +399,32 @@ impl WindowManagerApp {
         self.cursor_hittest_enabled = should_enable_hittest;
     }
 
+    /// Closes the popup after a click outside it or when Escape goes down.
+    ///
+    /// Outside the popup and the lints the overlay is click-through, so the click goes to the app
+    /// under it and the window gets no event. The broker reports the click passively instead.
+    /// Clicks on the popup and on lints are left to egui and `select_hit_lint`.
+    ///
+    /// Call it at every OS poll, also while the overlays are paused, so that a pause clears the
+    /// baselines.
+    fn close_popup_on_outside_input(&mut self) {
+        let sample = (!self.overlays_paused).then(|| InputSample {
+            mouse_down_count: self.os_broker.mouse_down_count(),
+            escape_down: self.os_broker.is_escape_key_down(),
+            cursor: self.os_broker.cursor_position(),
+        });
+        let render_state = &self.render_state;
+        let close = self
+            .outside_input
+            .closes_popup(sample, render_state.has_popup(), |pos| {
+                render_state.click_closes_popup(pos)
+            });
+        if close {
+            self.render_state.close_popup();
+            self.request_redraws();
+        }
+    }
+
     /// Opens or replaces the popup only when the actual click target is a lint, leaving popup clicks
     /// for egui controls such as the close button.
     fn select_hit_lint(&mut self) {
@@ -356,6 +462,10 @@ impl ApplicationHandler for WindowManagerApp {
             // Pause OS reads and repaint deadlines, but keep configuration synchronization alive.
             let was_paused = self.overlays_paused;
             self.overlays_paused = self.should_pause_overlays();
+            // Before the lint read: a changed lint display clears the popup bounds until the next
+            // frame, and the click would be lost. Before the hit test, so a closed popup no longer
+            // catches the cursor.
+            self.close_popup_on_outside_input();
             let interval = if self.overlays_paused {
                 self.repaints.deadlines.clear();
                 OVERLAY_RESUME_CHECK_INTERVAL
@@ -542,6 +652,135 @@ fn system_theme() -> egui::Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_polled_value_is_only_a_baseline() {
+        let mut clicks = PolledInput::new();
+        assert!(!clicks.changed(Some(7_u32)));
+        assert!(!clicks.changed(Some(7)));
+        assert!(clicks.changed(Some(8)));
+        assert!(!clicks.changed(Some(8)));
+    }
+
+    #[test]
+    fn several_clicks_between_polls_are_one_change() {
+        let mut clicks = PolledInput::new();
+        clicks.changed(Some(10_u32));
+        assert!(clicks.changed(Some(13)));
+        assert!(!clicks.changed(Some(13)));
+    }
+
+    #[test]
+    fn wrapped_click_count_is_a_change() {
+        let mut clicks = PolledInput::new();
+        clicks.changed(Some(u32::MAX));
+        assert!(clicks.changed(Some(u32::MAX.wrapping_add(1))));
+    }
+
+    #[test]
+    fn forgotten_or_unknown_baseline_ignores_earlier_input() {
+        let mut clicks = PolledInput::new();
+        clicks.changed(Some(1_u32));
+        clicks.forget();
+        assert!(!clicks.changed(Some(5)));
+        assert!(clicks.changed(Some(6)));
+
+        assert!(!clicks.changed(None));
+        assert!(!clicks.changed(Some(9)));
+        assert!(clicks.changed(Some(10)));
+    }
+
+    #[test]
+    fn unsupported_platform_never_reports_a_change() {
+        let mut clicks = PolledInput::<u32>::new();
+        for _ in 0..3 {
+            assert!(!clicks.changed(None));
+        }
+    }
+
+    #[test]
+    fn key_state_change_reports_press_and_release() {
+        let mut escape = PolledInput::new();
+        assert!(!escape.changed(Some(true)), "a held key is no new press");
+        assert!(escape.changed(Some(false)));
+        assert!(escape.changed(Some(true)));
+        assert!(!escape.changed(Some(true)));
+    }
+
+    const CURSOR: egui::Pos2 = egui::pos2(10.0, 20.0);
+
+    fn sample(mouse_down_count: u32, escape_down: bool) -> Option<InputSample> {
+        Some(InputSample {
+            mouse_down_count: Some(mouse_down_count),
+            escape_down,
+            cursor: Some(CURSOR),
+        })
+    }
+
+    /// An input tracker after one poll, so that the next poll can report a change.
+    fn outside_input() -> OutsideInput {
+        let mut input = OutsideInput::new();
+        assert!(!input.closes_popup(sample(0, false), true, |_| true));
+        input
+    }
+
+    #[test]
+    fn click_outside_closes_popup_at_cursor_position() {
+        let mut input = outside_input();
+        let mut checked = None;
+        assert!(input.closes_popup(sample(1, false), true, |pos| {
+            checked = Some(pos);
+            true
+        }));
+        assert_eq!(checked, Some(CURSOR));
+    }
+
+    #[test]
+    fn click_on_popup_or_lint_keeps_popup() {
+        let mut input = outside_input();
+        assert!(!input.closes_popup(sample(1, false), true, |_| false));
+    }
+
+    #[test]
+    fn click_at_unknown_cursor_position_keeps_popup() {
+        let mut input = outside_input();
+        let unknown_cursor = Some(InputSample {
+            cursor: None,
+            ..sample(1, false).unwrap()
+        });
+        assert!(!input.closes_popup(unknown_cursor, true, |_| true));
+    }
+
+    #[test]
+    fn no_click_keeps_popup() {
+        let mut input = outside_input();
+        assert!(!input.closes_popup(sample(0, false), true, |_| true));
+    }
+
+    #[test]
+    fn input_without_popup_closes_nothing() {
+        let mut input = outside_input();
+        assert!(!input.closes_popup(sample(1, true), false, |_| true));
+        // The input became the baseline, so it does not close a popup that opens later.
+        assert!(!input.closes_popup(sample(1, true), true, |_| true));
+    }
+
+    #[test]
+    fn escape_press_closes_popup_but_release_does_not() {
+        let mut input = outside_input();
+        assert!(input.closes_popup(sample(0, true), true, |_| false));
+        assert!(!input.closes_popup(sample(0, true), true, |_| false));
+        assert!(!input.closes_popup(sample(0, false), true, |_| false));
+    }
+
+    #[test]
+    fn input_during_pause_is_ignored_after_it() {
+        let mut input = outside_input();
+        assert!(!input.closes_popup(None, true, |_| true));
+        // The click and the Escape press happened during the pause.
+        assert!(!input.closes_popup(sample(1, true), true, |_| true));
+        assert!(input.closes_popup(sample(2, true), true, |_| true));
+    }
 
     #[test]
     fn idle_schedule_has_no_deadline() {

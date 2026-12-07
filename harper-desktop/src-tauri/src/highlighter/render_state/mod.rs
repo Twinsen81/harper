@@ -202,6 +202,23 @@ impl RenderState {
         self.flyout_height = None;
     }
 
+    /// Whether a lint's suggestion popup is open.
+    pub fn has_popup(&self) -> bool {
+        self.highlighted_lint.is_some()
+    }
+
+    /// Whether a click at `pos` must close the popup: a popup is open, its drawn bounds are
+    /// known, and the click is outside the popup and outside every lint.
+    ///
+    /// Bounds are unknown between a geometry change and the next frame, so a click then does not
+    /// count as outside. A click on a lint is left to the lint selection, which opens that lint's
+    /// popup.
+    pub fn click_closes_popup(&self, pos: egui::Pos2) -> bool {
+        self.has_popup()
+            && self.popup_layout().is_some()
+            && self.hit_target_at_pos(pos) == HitTarget::None
+    }
+
     /// Checks if a given position touches a hit target.
     pub fn hit_target_at_pos(&self, pos: egui::Pos2) -> HitTarget {
         if self
@@ -696,6 +713,71 @@ mod tests {
             paint_frame(&mut state, &context, 0, Vec::new()),
             Duration::MAX
         );
+    }
+
+    /// A point on the built-in display far from `lint_at(100.0)` and from its popup.
+    const EMPTY_SPOT: egui::Pos2 = egui::pos2(1400.0, 900.0);
+
+    /// Opens the popup of the first lint and paints it until its bounds are known.
+    fn painted_popup(lints: Vec<ActionableLint>) -> RenderState {
+        let context = egui::Context::default();
+        let mut state = state(lints);
+        state.open_popup(Some(0), || None);
+        for _ in 0..5 {
+            paint_frame(&mut state, &context, 0, Vec::new());
+        }
+        assert!(state.popup_layout().is_some());
+        state
+    }
+
+    #[test]
+    fn click_outside_painted_popup_closes_it() {
+        let state = painted_popup(vec![lint_at(100.0)]);
+        assert_eq!(state.hit_target_at_pos(EMPTY_SPOT), HitTarget::None);
+        assert!(state.click_closes_popup(EMPTY_SPOT));
+    }
+
+    #[test]
+    fn click_inside_popup_keeps_it() {
+        let state = painted_popup(vec![lint_at(100.0)]);
+        let layout = state.popup_layout().unwrap();
+        for pos in [layout.list.center(), layout.flyout.center()] {
+            assert_eq!(state.hit_target_at_pos(pos), HitTarget::Popup);
+            assert!(!state.click_closes_popup(pos));
+        }
+    }
+
+    #[test]
+    fn click_on_lint_is_left_to_lint_selection() {
+        let mut other = lint_near_bottom();
+        other.rect.x = 1200.0;
+        let state = painted_popup(vec![lint_at(100.0), other]);
+        let on_other = egui::pos2(1210.0, 950.0);
+        let on_own = egui::pos2(110.0, 110.0);
+        assert_eq!(state.hit_target_at_pos(on_other), HitTarget::Lint(1));
+        assert_eq!(state.hit_target_at_pos(on_own), HitTarget::Lint(0));
+        assert!(!state.click_closes_popup(on_other));
+        assert!(!state.click_closes_popup(on_own));
+    }
+
+    #[test]
+    fn click_while_popup_bounds_are_unknown_keeps_popup() {
+        let mut state = state(vec![lint_at(100.0)]);
+        state.open_popup(Some(0), || None);
+        assert!(!state.click_closes_popup(EMPTY_SPOT));
+
+        let mut state = painted_popup(vec![lint_at(100.0)]);
+        state.invalidate_popup_bounds();
+        assert!(!state.click_closes_popup(EMPTY_SPOT));
+        assert!(state.has_popup());
+    }
+
+    #[test]
+    fn click_without_popup_closes_nothing() {
+        let mut state = painted_popup(vec![lint_at(100.0)]);
+        state.close_popup();
+        assert!(!state.has_popup());
+        assert!(!state.click_closes_popup(EMPTY_SPOT));
     }
 
     /// A lint near the bottom of the built-in display, like a word in a chat's message field.
