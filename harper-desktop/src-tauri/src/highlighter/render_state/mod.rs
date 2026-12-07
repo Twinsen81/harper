@@ -295,6 +295,16 @@ impl RenderState {
                 flyout: rendered.flyout.translate(window_rect.min.to_vec2()),
             });
             self.flyout_height = Some(rendered.flyout.height());
+            // This pass placed the flyout with an old or unknown height. Ask egui to discard it and
+            // run a second pass with the drawn height, so the misplaced card is never shown.
+            // egui gives the second pass no input events, and the user never saw these cards, so
+            // the discarded pass applies no action. The second pass reports hover again.
+            let flyout_resized = self.flyout_height != flyout_height_before;
+            if flyout_resized {
+                ui.ctx().request_discard("the flyout card height changed");
+            }
+            let discarded = ui.ctx().will_discard();
+            let action = if discarded { None } else { action };
             match action {
                 Some(LintCardAction::Close) => self.close_popup(),
                 Some(LintCardAction::OpenSettings) => {
@@ -362,15 +372,14 @@ impl RenderState {
 
             // Actions happen after painting. Draw their result (including a cleared popup) on the
             // next frame, and keep the custom flyout animation alive only until it reaches target.
-            // A new drawn flyout height also needs one more frame to place the flyout with it.
+            // When egui cannot run a second pass, a new drawn flyout height needs one more frame to
+            // place the flyout with it.
             let animating = self.highlighted_lint.is_some_and(|index| {
                 self.current_sidebar_position
                     != sidebar_target(&self.lints()[index].lint, self.shown_suggestion)
             });
-            let flyout_resized =
-                self.highlighted_lint.is_some() && self.flyout_height != flyout_height_before;
             if animating
-                || flyout_resized
+                || (flyout_resized && !discarded)
                 || popup_before != (self.highlighted_lint, self.shown_suggestion)
             {
                 ui.ctx().request_repaint();
@@ -716,27 +725,151 @@ mod tests {
         assert_eq!(layout.flyout.bottom(), layout.list.bottom());
     }
 
+    /// Checks that the drawn flyout of a popup above the word ends at the list's bottom edge.
+    fn assert_flyout_next_to_list(state: &RenderState) {
+        let layout = state.popup_layout().unwrap();
+        assert!(layout.flyout.height() > layout.list.height());
+        assert_eq!(layout.flyout.bottom(), layout.list.bottom());
+    }
+
     #[test]
-    fn new_flyout_height_requests_one_frame_then_stops() {
+    fn first_frame_of_popup_draws_flyout_next_to_list() {
         let context = egui::Context::default();
         let mut state = state(vec![lint_near_bottom()]);
         state.open_popup(Some(0), || None);
 
-        assert_eq!(
-            paint_frame(&mut state, &context, 0, Vec::new()),
-            Duration::ZERO
-        );
-        assert!(state.flyout_height.is_some());
-        let flyout_height = state.flyout_height;
+        paint_frame(&mut state, &context, 0, Vec::new());
+
+        assert_flyout_next_to_list(&state);
+    }
+
+    #[test]
+    fn switching_popups_draws_flyout_next_to_list_in_first_frame() {
+        let context = egui::Context::default();
+        let mut other = lint_near_bottom();
+        other.rect.x = 600.0;
+        let mut state = state(vec![lint_near_bottom(), other]);
+        state.open_popup(Some(0), || None);
         // egui's own animations, such as the card fade-in, request frames for a short time.
-        for _ in 0..30 {
+        for _ in 0..40 {
             paint_frame(&mut state, &context, 0, Vec::new());
         }
-        assert_eq!(state.flyout_height, flyout_height);
         assert_eq!(
             paint_frame(&mut state, &context, 0, Vec::new()),
             Duration::MAX
         );
+
+        state.open_popup(Some(1), || None);
+        paint_frame(&mut state, &context, 0, Vec::new());
+
+        assert_eq!(state.popup_layout().unwrap().list.left(), 600.0);
+        assert_flyout_next_to_list(&state);
+    }
+
+    #[test]
+    fn without_second_pass_new_flyout_height_requests_one_frame() {
+        let context = egui::Context::default();
+        context.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut other = lint_near_bottom();
+        other.rect.x = 600.0;
+        let mut state = state(vec![lint_near_bottom(), other]);
+        state.open_popup(Some(0), || None);
+        for _ in 0..40 {
+            paint_frame(&mut state, &context, 0, Vec::new());
+        }
+        assert_eq!(
+            paint_frame(&mut state, &context, 0, Vec::new()),
+            Duration::MAX
+        );
+
+        state.open_popup(Some(1), || None);
+        assert_eq!(
+            paint_frame(&mut state, &context, 0, Vec::new()),
+            Duration::ZERO
+        );
+        paint_frame(&mut state, &context, 0, Vec::new());
+        assert_flyout_next_to_list(&state);
+        assert_eq!(
+            paint_frame(&mut state, &context, 0, Vec::new()),
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn discarded_pass_applies_no_action() {
+        let applied = Rc::new(Cell::new(0));
+        let callback_applied = applied.clone();
+        let lint = lint_near_bottom();
+        let lint = ActionableLint::new(
+            lint.rect,
+            lint.rule_name,
+            lint.lint,
+            lint.source_text,
+            move |_| callback_applied.set(callback_applied.get() + 1),
+        );
+        let context = egui::Context::default();
+        let mut state = state(vec![lint]);
+        state.open_popup(Some(0), || None);
+        for _ in 0..30 {
+            paint_frame(&mut state, &context, 0, Vec::new());
+        }
+        let pos = state.popup_layout().unwrap().list.min + egui::vec2(80.0, 20.0);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        // A click in the first frame of a new popup hits cards that the user has not seen yet.
+        state.close_popup();
+        state.open_popup(Some(0), || None);
+        paint_frame(
+            &mut state,
+            &context,
+            0,
+            vec![egui::Event::PointerMoved(pos), click(true), click(false)],
+        );
+        assert_eq!(applied.get(), 0);
+        assert_eq!(state.highlighted_lint, Some(0));
+
+        for _ in 0..30 {
+            paint_frame(&mut state, &context, 0, Vec::new());
+        }
+        assert_eq!(applied.get(), 0);
+        for pressed in [true, false] {
+            paint_frame(&mut state, &context, 0, vec![click(pressed)]);
+        }
+        assert_eq!(applied.get(), 1);
+        assert_eq!(state.highlighted_lint, None);
+    }
+
+    #[test]
+    fn next_popup_does_not_keep_previous_flyout_height() {
+        let long = || {
+            let mut lint = lint_at(300.0);
+            lint.lint.message =
+                "This explanation is long enough to wrap over many lines. ".repeat(6);
+            lint
+        };
+        let context = egui::Context::default();
+        let mut fresh = state(vec![lint_at(100.0), long()]);
+        fresh.open_popup(Some(1), || None);
+        paint_frame(&mut fresh, &context, 0, Vec::new());
+        let long_height = fresh.popup_layout().unwrap().flyout.height();
+
+        let context = egui::Context::default();
+        let mut state = state(vec![lint_at(100.0), long()]);
+        state.open_popup(Some(0), || None);
+        for _ in 0..5 {
+            paint_frame(&mut state, &context, 0, Vec::new());
+        }
+        let short_height = state.popup_layout().unwrap().flyout.height();
+        state.open_popup(Some(1), || None);
+        paint_frame(&mut state, &context, 0, Vec::new());
+
+        assert!(long_height > short_height);
+        assert_eq!(state.popup_layout().unwrap().flyout.height(), long_height);
     }
 
     #[test]
