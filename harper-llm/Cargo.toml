@@ -19,3 +19,8 @@ tokio = { version = "1.52.1", default-features = false, features = ["sync", "tim
 
 [dev-dependencies]
 tokio = { version = "1.52.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+
+# Runs the unit tests of the LanguageTool mode with `cargo test`.
+[[example]]
+name = "eval"
+test = true
