@@ -1,4 +1,4 @@
-use super::text_handler::{TextHandler, TextTarget};
+use super::text_handler::{TextHandler, TextTarget, write_edits};
 use accessibility::attribute::AXUIElementAttributes;
 use accessibility::ui_element::AXUIElement;
 use accessibility::{Error, TreeVisitor, TreeWalker, TreeWalkerFlow};
@@ -12,13 +12,14 @@ use core::{ffi::c_void, mem::MaybeUninit};
 use core_foundation::base::{CFRange, CFType, TCFType};
 use core_foundation::string::CFString;
 use objc2_foundation::NSRect;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::{
     cell::{Cell, RefCell},
     ptr,
 };
 
-use crate::rect::{ActionableLint, Rect};
+use crate::rect::{ActionableLint, FixAllWriter, Rect};
 
 use super::LintCallback;
 
@@ -163,6 +164,7 @@ impl TreeVisitor for RectCollector<'_> {
 
         let mut rects = self.rects.borrow_mut();
         let organized_lints = (self.lint_text.borrow_mut())(&string);
+        let fix_all_writer = fix_all_writer(&target, &string, &self.handler);
 
         for (rule_name, lints) in organized_lints {
             for lint in lints {
@@ -181,22 +183,25 @@ impl TreeVisitor for RectCollector<'_> {
                     let span = lint.span;
                     let handler = self.handler.clone();
 
-                    rects.push(ActionableLint::new(
-                        rect,
-                        rule_name.clone(),
-                        lint,
-                        source_text,
-                        move |suggestion| {
-                            if let Err(error) = handler.write_text(
-                                &target,
-                                &suggestion_source_text,
-                                span,
-                                &suggestion,
-                            ) {
-                                eprintln!("Unable to apply suggestion: {error}");
-                            }
-                        },
-                    ));
+                    rects.push(
+                        ActionableLint::new(
+                            rect,
+                            rule_name.clone(),
+                            lint,
+                            source_text,
+                            move |suggestion| {
+                                if let Err(error) = handler.write_text(
+                                    &target,
+                                    &suggestion_source_text,
+                                    span,
+                                    &suggestion,
+                                ) {
+                                    eprintln!("Unable to apply suggestion: {error}");
+                                }
+                            },
+                        )
+                        .with_fix_all_writer(fix_all_writer.clone()),
+                    );
                 }
             }
         }
@@ -233,6 +238,24 @@ impl<'a> RectCollector<'a> {
             Some(rects)
         }
     }
+}
+
+/// PROTOTYPE: the "Fix all" writer for the text element at `target` with the text `snapshot`.
+/// It uses the same handler as the single suggestions.
+fn fix_all_writer(
+    target: &TextTarget,
+    snapshot: &str,
+    handler: &Arc<dyn TextHandler>,
+) -> FixAllWriter {
+    let target = target.clone();
+    let snapshot = snapshot.to_owned();
+    let handler = handler.clone();
+
+    Rc::new(move |edits| {
+        if let Err(error) = write_edits(handler.as_ref(), &target, &snapshot, edits) {
+            eprintln!("Unable to fix all: {error}");
+        }
+    })
 }
 
 /// Returns whether an accessibility element has a text role Harper can lint.

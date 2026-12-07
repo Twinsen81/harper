@@ -1,5 +1,13 @@
+use std::rc::Rc;
+
 use crate::color::Color;
+use crate::fix_all::LineEdit;
 use harper_core::linting::{Lint, Suggestion};
+
+/// PROTOTYPE: writes the edits of "Fix all" into the text element of a lint. The edits are
+/// sorted by position and relative to the text that the lint was found in. All lints of one
+/// element share the writer.
+pub type FixAllWriter = Rc<dyn Fn(&[LineEdit])>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -66,6 +74,7 @@ pub struct ActionableLint {
     pub lint: Lint,
     pub source_text: String,
     apply_suggestion: Option<Box<dyn FnOnce(Suggestion)>>,
+    fix_all_writer: Option<FixAllWriter>,
 }
 
 impl PositionedLint {
@@ -88,7 +97,18 @@ impl ActionableLint {
             lint,
             source_text,
             apply_suggestion: Some(Box::new(apply_suggestion)),
+            fix_all_writer: None,
         }
+    }
+
+    /// PROTOTYPE: adds the writer for "Fix all". Without it, the popup has no "Fix all" row.
+    pub fn with_fix_all_writer(mut self, writer: FixAllWriter) -> Self {
+        self.fix_all_writer = Some(writer);
+        self
+    }
+
+    pub fn fix_all_writer(&self) -> Option<FixAllWriter> {
+        self.fix_all_writer.clone()
     }
 
     pub fn apply_suggestion(&mut self, suggestion: Suggestion) {

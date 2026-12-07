@@ -36,4 +36,8 @@ impl TextHandler for RoutingTextHandler {
         self.handler(&target.bundle_id)
             .write_text(target, snapshot, span, suggestion)
     }
+    fn has_only_text(&self, target: &TextTarget, snapshot: &str, span: Span<char>) -> bool {
+        self.handler(&target.bundle_id)
+            .has_only_text(target, snapshot, span)
+    }
 }

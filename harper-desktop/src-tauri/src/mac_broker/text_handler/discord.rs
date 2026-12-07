@@ -1,6 +1,8 @@
 use super::super::accessibility_text::cf_type_to_string;
 use super::edit::plan_edit;
-use super::selection::{activate_target, prefix_offset, select_range, type_text};
+use super::selection::{
+    activate_target, prefix_offset, range_has_only_text, select_range, type_text,
+};
 use super::{DefaultTextHandler, TextHandler, TextResult, TextTarget};
 use accessibility::{attribute::AXUIElementAttributes, ui_element::AXUIElement};
 use core_foundation::base::CFRange;
@@ -19,6 +21,9 @@ impl TextHandler for DiscordTextHandler {
         suggestion: &Suggestion,
     ) -> TextResult<()> {
         apply_discord_edit(target.pid, &target.element, snapshot, span, suggestion)
+    }
+    fn has_only_text(&self, target: &TextTarget, snapshot: &str, span: Span<char>) -> bool {
+        range_has_only_text(&target.element, snapshot, span)
     }
 }
 

@@ -1,12 +1,14 @@
 mod default;
 mod discord;
 mod edit;
+mod fix_all;
 mod router;
 mod selection;
 
 use accessibility::ui_element::AXUIElement;
 use default::DefaultTextHandler;
 use discord::DiscordTextHandler;
+pub use fix_all::write_edits;
 use harper_core::{Span, linting::Suggestion};
 pub use router::RoutingTextHandler;
 use std::sync::Arc;
@@ -33,4 +35,10 @@ pub trait TextHandler: Send + Sync {
         span: Span<char>,
         suggestion: &Suggestion,
     ) -> TextResult<()>;
+    /// PROTOTYPE: whether the editor's text ranges hold the characters of `span` in `snapshot`
+    /// and nothing else (no inline image or mention). "Fix all" then may retype the range.
+    /// Returns `true` when the editor cannot tell.
+    fn has_only_text(&self, _target: &TextTarget, _snapshot: &str, _span: Span<char>) -> bool {
+        true
+    }
 }
