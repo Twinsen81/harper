@@ -66,7 +66,7 @@ function fallbackInitial(value: string) {
 }
 </script>
 
-<div bind:this={element} class={`app-icon ${className}`} style="--app-tint: #6b6f78" aria-hidden="true">
+<div bind:this={element} class={`app-icon ${className}`} style="--app-tint: var(--settings-app-tint)" aria-hidden="true">
   {#if iconDataUrl}
     <img src={iconDataUrl} alt="" />
   {:else}

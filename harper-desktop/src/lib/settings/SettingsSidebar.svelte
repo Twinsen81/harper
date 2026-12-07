@@ -102,12 +102,12 @@ export let active: SectionId;
   }
 
   .nav-item:hover {
-    background: rgba(0, 0, 0, 0.045);
+    background: var(--settings-hover-strong);
   }
 
   .nav-item.selected {
     background: var(--settings-accent);
-    color: #fff;
+    color: var(--settings-on-color);
   }
 
   .tile {
@@ -118,10 +118,8 @@ export let active: SectionId;
     place-items: center;
     border-radius: 6px;
     background: var(--tile-gradient);
-    color: #fff;
-    box-shadow:
-      0 1px 1px rgba(0, 0, 0, 0.08),
-      inset 0 0.5px 0 rgba(255, 255, 255, 0.35);
+    color: var(--settings-on-color);
+    box-shadow: var(--settings-nav-tile-shadow);
   }
 
   .tile :global(.settings-icon) {
