@@ -1,8 +1,8 @@
 use super::super::accessibility_text::cf_type_to_string;
 use super::edit::{EditPlan, WritePath, choose_write_path, confirm_selection, plan_edit};
 use super::selection::{
-    activate_target, can_replace_selected_text, prefix_offset, replace_selected_text, select_range,
-    selected_text, set_selection, type_text,
+    activate_target, prefix_offset, replace_selected_text, select_range, selected_text,
+    set_selection, text_input, type_text,
 };
 use super::{TextHandler, TextResult, TextTarget};
 use accessibility::{attribute::AXUIElementAttributes, ui_element::AXUIElement};
@@ -34,7 +34,7 @@ impl TextHandler for DefaultTextHandler {
         let element = &target.element;
         let path = choose_write_path(
             select_planned_range(target.pid, element, &current, &plan),
-            can_replace_selected_text(element),
+            text_input(element),
             &current,
         );
         match path {

@@ -46,19 +46,60 @@ pub enum WritePath<T> {
     Refuse(String),
 }
 
+/// How an editor can take the replacement text, apart from a whole-value write.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TextInput {
+    /// AXSelectedText is settable.
+    SelectedText,
+    /// AXSelectedText is not settable, but the editor is a web view (Chromium or
+    /// WebKit: AXSelectedTextMarkerRange is settable) that inserts the Unicode
+    /// string of a keyboard event.
+    TypedText,
+    /// Neither. Other frameworks can ignore the event string and use the key code.
+    None,
+}
+
 /// Chooses the write path from the result of selecting and confirming the range,
-/// whether AXSelectedText is settable, and the current editor text.
+/// the editor's text input, and the current editor text.
 pub fn choose_write_path<T>(
     selected: Result<T, String>,
-    selected_text_settable: bool,
+    input: TextInput,
     current: &str,
 ) -> WritePath<T> {
-    match selected {
-        Ok(selection) if selected_text_settable => WritePath::SelectedText(selection),
-        Ok(selection) => WritePath::Keyboard(selection),
-        Err(reason) if has_line_break(current) => WritePath::Refuse(reason),
-        Err(reason) => WritePath::WholeValue(reason),
+    let reason = match (selected, input) {
+        (Ok(selection), TextInput::SelectedText) => return WritePath::SelectedText(selection),
+        (Ok(selection), TextInput::TypedText) => return WritePath::Keyboard(selection),
+        (Ok(_), TextInput::None) => {
+            "the editor takes neither AXSelectedText nor typed text".to_owned()
+        }
+        (Err(reason), _) => reason,
+    };
+    if has_line_break(current) {
+        WritePath::Refuse(reason)
+    } else {
+        WritePath::WholeValue(reason)
     }
+}
+
+/// Splits `text` into chunks of at most `max_units` UTF-16 code units, on char
+/// boundaries, so a surrogate pair is never split. Keyboard events can lose the
+/// part of a long string after 20 units.
+pub fn utf16_chunks(text: &str, max_units: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut chunk = String::new();
+    let mut units = 0;
+    for c in text.chars() {
+        if units + c.len_utf16() > max_units && !chunk.is_empty() {
+            chunks.push(std::mem::take(&mut chunk));
+            units = 0;
+        }
+        chunk.push(c);
+        units += c.len_utf16();
+    }
+    if !chunk.is_empty() {
+        chunks.push(chunk);
+    }
+    chunks
 }
 
 /// Maps Harper's character span to the UTF-16 range and text a native editor needs.
@@ -314,32 +355,53 @@ mod tests {
         "first line\u{2029}second teh",
     ];
 
+    const INPUTS: [TextInput; 3] = [
+        TextInput::SelectedText,
+        TextInput::TypedText,
+        TextInput::None,
+    ];
+
     #[test]
     fn confirmed_range_uses_selected_text_when_it_is_settable() {
         for text in ["one line teh", MULTI_LINE[0]] {
             assert_eq!(
-                choose_write_path(Ok(()), true, text),
+                choose_write_path(Ok(()), TextInput::SelectedText, text),
                 WritePath::SelectedText(())
             );
         }
     }
 
     #[test]
-    fn confirmed_range_is_typed_when_selected_text_is_not_settable() {
+    fn confirmed_range_is_typed_in_web_views_without_selected_text() {
         // Chromium: Conductor, Slack, Linear.
         for text in ["one line teh", MULTI_LINE[0]] {
             assert_eq!(
-                choose_write_path(Ok(()), false, text),
+                choose_write_path(Ok(()), TextInput::TypedText, text),
                 WritePath::Keyboard(())
             );
         }
     }
 
     #[test]
+    fn other_editors_without_selected_text_are_never_typed_into() {
+        // Such editors can insert the key code ("a") in place of the event string.
+        assert!(matches!(
+            choose_write_path(Ok(()), TextInput::None, "one line teh"),
+            WritePath::WholeValue(_)
+        ));
+        for text in MULTI_LINE {
+            assert!(matches!(
+                choose_write_path(Ok(()), TextInput::None, text),
+                WritePath::Refuse(_)
+            ));
+        }
+    }
+
+    #[test]
     fn multi_line_text_never_gets_a_whole_value_write() {
         for text in MULTI_LINE {
-            for settable in [true, false] {
-                let path = choose_write_path::<()>(Err("unconfirmed".to_owned()), settable, text);
+            for input in INPUTS {
+                let path = choose_write_path::<()>(Err("unconfirmed".to_owned()), input, text);
                 assert_eq!(
                     path,
                     WritePath::Refuse("unconfirmed".to_owned()),
@@ -351,12 +413,36 @@ mod tests {
 
     #[test]
     fn unconfirmed_single_line_text_keeps_the_whole_value_write() {
-        for settable in [true, false] {
+        for input in INPUTS {
             assert_eq!(
-                choose_write_path::<()>(Err("unconfirmed".to_owned()), settable, "one line teh"),
+                choose_write_path::<()>(Err("unconfirmed".to_owned()), input, "one line teh"),
                 WritePath::WholeValue("unconfirmed".to_owned())
             );
         }
+    }
+
+    #[test]
+    fn typed_text_is_split_into_chunks_of_at_most_20_utf16_units() {
+        let text = "a much longer replacement than twenty units";
+        let chunks = utf16_chunks(text, 20);
+
+        assert_eq!(chunks.concat(), text);
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|chunk| utf16_len(chunk) <= 20));
+        assert_eq!(utf16_chunks("short", 20), vec!["short"]);
+        assert!(utf16_chunks("", 20).is_empty());
+    }
+
+    #[test]
+    fn chunks_never_split_a_surrogate_pair() {
+        // The emoji would take units 20 and 21: it starts the second chunk.
+        let text = format!("{}🙂{}", "x".repeat(19), "y".repeat(5));
+        let chunks = utf16_chunks(&text, 20);
+
+        assert_eq!(chunks, vec!["x".repeat(19), format!("🙂{}", "y".repeat(5))]);
+        // Exactly 20 units with the emoji at the end stays one chunk.
+        let text = format!("{}🙂", "x".repeat(18));
+        assert_eq!(utf16_chunks(&text, 20), vec![text.clone()]);
     }
 
     #[test]

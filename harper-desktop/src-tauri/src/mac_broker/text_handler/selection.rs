@@ -3,7 +3,7 @@ use super::super::{
     focused_window_pid::focused_window_pid,
 };
 use super::TextResult;
-use super::edit::prefix_candidates;
+use super::edit::{TextInput, prefix_candidates, utf16_chunks};
 use accessibility::{
     attribute::{AXAttribute, AXUIElementAttributes},
     ui_element::AXUIElement,
@@ -132,13 +132,6 @@ pub fn selected_text(element: &AXUIElement) -> Option<String> {
     cf_type_to_string(&element.attribute(&selected_text_attribute()).ok()?)
 }
 
-/// Returns whether the editor accepts writes to its selected text.
-pub fn can_replace_selected_text(element: &AXUIElement) -> bool {
-    element
-        .is_settable(&selected_text_attribute())
-        .unwrap_or(false)
-}
-
 /// Replaces the selected text the way typing does, so the editor keeps the rest of
 /// its content and its own model of it.
 pub fn replace_selected_text(element: &AXUIElement, text: &str) -> TextResult<()> {
@@ -161,18 +154,52 @@ pub fn type_text(pid: i32, app: &AXUIElement, element: &AXUIElement, text: &str)
     }
     let source =
         CGEventSource::new(CGEventSourceStateID::Private).map_err(|_| "keyboard unavailable")?;
-    let key = if text.is_empty() { 51 } else { 0 };
+    // An empty text is one Delete key press (key code 51) without a string.
+    let chunks = utf16_chunks(text, MAX_TYPED_UNITS);
+    let (key, strings) = if chunks.is_empty() {
+        (51, vec![None])
+    } else {
+        (0, chunks.into_iter().map(Some).collect())
+    };
     let event = |down| {
         CGEvent::new_keyboard_event(source.clone(), key, down)
             .map_err(|_| "keyboard event unavailable")
     };
-    let down = event(true)?;
-    let up = event(false)?;
-    if !text.is_empty() {
-        down.set_string(text);
-        up.set_string(text);
+    // Create every event before the first is posted, so an error types nothing.
+    let mut presses = Vec::new();
+    for string in strings {
+        let down = event(true)?;
+        let up = event(false)?;
+        if let Some(string) = string {
+            down.set_string(&string);
+            up.set_string(&string);
+        }
+        presses.push((down, up));
     }
-    down.post_to_pid(pid);
-    up.post_to_pid(pid);
+    for (down, up) in presses {
+        down.post_to_pid(pid);
+        up.post_to_pid(pid);
+    }
     Ok(())
+}
+
+/// Longest string, in UTF-16 units, put into one keyboard event.
+const MAX_TYPED_UNITS: usize = 20;
+
+/// Tells how the editor can take replacement text. A settable
+/// AXSelectedTextMarkerRange marks a Chromium or WebKit web view, which inserts
+/// the Unicode string of a keyboard event.
+pub fn text_input(element: &AXUIElement) -> TextInput {
+    let settable = |name: &str| {
+        element
+            .is_settable(&AXAttribute::<CFType>::new(&CFString::new(name)))
+            .unwrap_or(false)
+    };
+    if settable(kAXSelectedTextAttribute) {
+        TextInput::SelectedText
+    } else if settable("AXSelectedTextMarkerRange") {
+        TextInput::TypedText
+    } else {
+        TextInput::None
+    }
 }
