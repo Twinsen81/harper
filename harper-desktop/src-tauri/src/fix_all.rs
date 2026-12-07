@@ -190,6 +190,8 @@ pub fn apply_edit(text: &str, edit: &TextEdit) -> String {
 
 /// A possible fix and its rank: lower ranks win when two fixes overlap.
 struct Candidate {
+    /// The span of the lint. An `InsertAfter` edit is empty at its end, but it fixes this text.
+    lint_span: Span<char>,
     edit: TextEdit,
     /// `false` for LLM fixes, so they sort first. Then the lint priority, then the position.
     rank: (bool, u8, usize, usize),
@@ -204,7 +206,17 @@ impl Candidate {
         let edit = suggestion_edit(lint.span, suggestion);
         let rank = (!is_llm, lint.priority, edit.span.start, edit.span.end);
 
-        Some(Self { edit, rank })
+        Some(Self {
+            lint_span: lint.span,
+            edit,
+            rank,
+        })
+    }
+
+    /// Whether the two candidates fix the same text: their lints overlap (like the display
+    /// merge in [`crate::llm_worker::merge_llm_lints`]) or their edits change the same text.
+    fn conflicts_with(&self, other: &Self) -> bool {
+        self.lint_span.overlaps_with(other.lint_span) || conflicts(self.edit.span, other.edit.span)
     }
 }
 
@@ -233,16 +245,18 @@ fn resolve_overlaps(text: &str, mut candidates: Vec<Candidate>) -> Vec<TextEdit>
     let chars: Vec<char> = text.chars().collect();
     candidates.sort_by_key(|candidate| candidate.rank);
 
-    let mut kept = candidates
+    let mut kept: Vec<TextEdit> = candidates
         .into_iter()
-        .map(|candidate| candidate.edit)
-        .filter(|edit| is_safe(&chars, edit))
-        .fold(Vec::new(), |mut kept: Vec<TextEdit>, edit| {
-            if !kept.iter().any(|other| conflicts(other.span, edit.span)) {
-                kept.push(edit);
+        .filter(|candidate| is_safe(&chars, &candidate.edit))
+        .fold(Vec::new(), |mut kept: Vec<Candidate>, candidate| {
+            if !kept.iter().any(|other| other.conflicts_with(&candidate)) {
+                kept.push(candidate);
             }
             kept
-        });
+        })
+        .into_iter()
+        .map(|candidate| candidate.edit)
+        .collect();
 
     kept.sort_by_key(|edit| (edit.span.start, edit.span.end));
     kept
@@ -541,6 +555,46 @@ mod tests {
         assert_eq!(
             fixed(text, &visible, &LlmState::Unavailable),
             "However, we left the house."
+        );
+    }
+
+    #[test]
+    fn llm_fix_wins_over_harper_insert_after_on_the_same_word() {
+        // DiscourseMarkers inserts a comma after "However"; the LLM replaces the word with
+        // "However," (`anchor_insertion` anchors an inserted comma to the word before it).
+        let text = "However we left early.";
+        let however = span_of(text, "However", 0);
+        let visible = [harper(however, vec![Suggestion::InsertAfter(vec![','])])];
+        let llm_state = LlmState::Available {
+            sentences: whole(text, true),
+            lints: vec![llm(however, "However,")],
+        };
+
+        let edits = ready(choose_fixes(text, &visible, &llm_state));
+
+        assert_eq!(
+            edits,
+            vec![TextEdit {
+                span: however,
+                text: "However,".to_owned(),
+            }]
+        );
+        assert_eq!(apply_all(text, &edits), "However, we left early.");
+    }
+
+    #[test]
+    fn llm_fix_wins_over_harper_oxford_comma() {
+        let text = "We bought apples, pears and plums.";
+        let pears = span_of(text, "pears", 0);
+        let visible = [harper(pears, vec![Suggestion::InsertAfter(vec![','])])];
+        let llm_state = LlmState::Available {
+            sentences: whole(text, true),
+            lints: vec![llm(pears, "pears,")],
+        };
+
+        assert_eq!(
+            fixed(text, &visible, &llm_state),
+            "We bought apples, pears, and plums."
         );
     }
 
