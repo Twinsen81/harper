@@ -376,7 +376,7 @@ async function prepareService() {
 }
 
 .permission-help summary:focus-visible {
-  outline: 2px solid var(--settings-accent, #2a6bd8);
+  outline: 2px solid var(--settings-accent-ink);
   outline-offset: 3px;
 }
 
@@ -388,7 +388,7 @@ async function prepareService() {
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--settings-accent);
+  color: var(--settings-accent-ink);
   text-decoration: underline;
   cursor: pointer;
 }

@@ -18,27 +18,27 @@ export const MAIN_NAV_ITEMS: NavItem[] = [
 	{
 		id: 'general',
 		label: 'General',
-		gradient: 'linear-gradient(180deg, #3e8cff 0%, #1a5dd9 100%)',
+		gradient: 'var(--settings-tile-general)',
 	},
 	{
 		id: 'dictionary',
 		label: 'Dictionary',
-		gradient: 'linear-gradient(180deg, #f5a0c0 0%, #c75c9c 100%)',
+		gradient: 'var(--settings-tile-dictionary)',
 	},
 	{
 		id: 'rules',
 		label: 'Rules',
-		gradient: 'linear-gradient(180deg, #4cc28b 0%, #1f8f5c 100%)',
+		gradient: 'var(--settings-tile-rules)',
 	},
 	{
 		id: 'weirpacks',
 		label: 'Weirpacks',
-		gradient: 'linear-gradient(180deg, #a78bfa 0%, #7c3aed 100%)',
+		gradient: 'var(--settings-tile-weirpacks)',
 	},
 	{
 		id: 'integrations',
 		label: 'Integrations',
-		gradient: 'linear-gradient(180deg, #6b6f78 0%, #3b3f48 100%)',
+		gradient: 'var(--settings-tile-integrations)',
 	},
 ];
 
@@ -46,7 +46,7 @@ export const FOOTER_NAV_ITEMS: NavItem[] = [
 	{
 		id: 'about',
 		label: 'About',
-		gradient: 'linear-gradient(180deg, #8dd1ff 0%, #4aa2e0 100%)',
+		gradient: 'var(--settings-tile-about)',
 	},
 ];
 

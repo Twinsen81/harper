@@ -461,7 +461,7 @@ function settingsValueToDialect(value: string): Dialect {
   border: 0;
   background: transparent;
   font: inherit;
-  color: var(--settings-accent);
+  color: var(--settings-accent-ink);
   text-decoration: underline;
   cursor: pointer;
 }

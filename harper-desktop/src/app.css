@@ -1,6 +1,9 @@
 @import "tailwindcss";
 @import "components/components.css";
 
+/* PROTOTYPE: dark mode follows the `.dark` class that `$lib/theme` sets, like the shared packages. */
+@custom-variant dark (&:where(.dark, .dark *));
+
 @layer base {
 	html,
 	body {
@@ -10,6 +13,11 @@
 
 	body {
 		overflow: hidden;
+	}
+
+	/* Native controls, scroll bars and the default page colors follow the dark appearance. */
+	:root.dark {
+		color-scheme: dark;
 	}
 }
 
