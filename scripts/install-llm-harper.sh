@@ -32,6 +32,10 @@ step() { printf '\n==> %s\n' "$*"; }
 fail() { printf '\nError: %s\n' "$*" >&2; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
 
+if $enable_llm && ! $setup_model && [[ -z "${HARPER_LLM_MODEL:-}" ]]; then
+  fail "--enable-llm needs --setup-model or HARPER_LLM_MODEL."
+fi
+
 repo="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 cd "$repo"
 
@@ -123,18 +127,28 @@ osascript -e 'quit app "Harper"' >/dev/null 2>&1 || true
 for _ in $(seq 1 20); do pgrep -f "Harper.app/Contents/MacOS/harper-desktop" >/dev/null || break; sleep 0.5; done
 pkill -f "Harper.app/Contents/MacOS/harper-desktop" 2>/dev/null || true
 
+official_backup="$HOME/Applications/Harper-official-backup.app"
 if [[ -d /Applications/Harper.app ]]; then
+  # An official release is signed with a Team ID. This build has none (ad-hoc signature).
+  # Keep one copy of the official app, so that the user can go back to it (see LLM_FORK.md).
+  team_id="$(codesign -dv /Applications/Harper.app 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  if [[ -n "$team_id" && "$team_id" != "not set" && ! -e "$official_backup" ]]; then
+    mkdir -p "$HOME/Applications"
+    ditto /Applications/Harper.app "$official_backup"
+    echo "The official Harper.app is saved at $official_backup."
+  fi
   backup="$(mktemp -d)/Harper.app"
   mv /Applications/Harper.app "$backup"
   echo "The previous Harper.app is at $backup (deleted when macOS cleans temporary files)."
 fi
 cp -R "$app" /Applications/Harper.app
 
+model="${HARPER_LLM_MODEL:-}"
+$setup_model && model="$model_key"
+[[ -n "$model" ]] || model="$model_key"
+
 if $enable_llm; then
   step "Turning on the AI check"
-  model="${HARPER_LLM_MODEL:-}"
-  $setup_model && model="$model_key"
-  [[ -n "$model" ]] || fail "--enable-llm needs --setup-model or HARPER_LLM_MODEL."
   config="$HOME/Library/Application Support/harper-desktop/config.json"
   if [[ -f "$config" ]]; then
     python3 -I - "$config" "$model" <<'PY'
@@ -162,7 +176,7 @@ Next steps:
      (System Settings > Privacy & Security > Accessibility). After a rebuild you may need
      to turn it off and on again.
   2. Harper > Settings > General > "AI check (prototype)": turn it on, set the model to
-     "$model_key", and click "Test the connection".
+     "$model", and click "Test the connection".
   3. Keep LM Studio running with its server started (LM Studio > Developer).
 To update later: git pull, then run this script again.
 EOF
