@@ -15,7 +15,7 @@ use anyhow::{Context, Result, anyhow};
 use harper_core::linting::{Lint, LintKind, Suggestion};
 use harper_core::{Dialect, Document, Span, Token, TokenStringExt};
 use lru::LruCache;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::LlmConfig;
@@ -222,6 +222,13 @@ impl LlmChecker {
         })
     }
 
+    /// Sends one minimal chat completions request, so that the model server loads the
+    /// configured model before the first real check. The answer is not used.
+    pub async fn warm_up(&self, config: &LlmConfig) -> Result<()> {
+        self.complete(config, &warm_up_body(config)).await?;
+        Ok(())
+    }
+
     /// Sends one chat completions request and returns the response body.
     pub async fn complete(&self, config: &LlmConfig, body: &Value) -> Result<String> {
         let _slot = self.request_slot.acquire().await?;
@@ -245,6 +252,25 @@ impl LlmChecker {
 
         Ok(text)
     }
+}
+
+/// The body of a warm-up request: a few words and one output token.
+fn warm_up_body(config: &LlmConfig) -> Value {
+    let mut body = json!({
+        "temperature": 0,
+        "stream": false,
+        "max_tokens": 1,
+        "messages": [{ "role": "user", "content": "Reply with OK." }],
+    });
+
+    if !config.model.is_empty() {
+        body["model"] = Value::String(config.model.clone());
+    }
+    if !config.reasoning_effort.is_empty() {
+        body["reasoning_effort"] = Value::String(config.reasoning_effort.clone());
+    }
+
+    body
 }
 
 /// Splits sentences into request batches of at most [`LlmConfig::batch_size`] sentences
@@ -357,7 +383,6 @@ fn lint_kind(kind: &str) -> LintKind {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -616,5 +641,59 @@ mod tests {
         assert!(checker.pending.lock().unwrap().is_empty());
         assert!(checker.cache.lock().unwrap().is_empty());
         assert_eq!(checker.generation(), 0);
+    }
+
+    /// Returns the JSON body of an HTTP request that [`read_request`] received.
+    fn request_json(request: &str) -> Value {
+        let (_, body) = request.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn warm_up_sends_one_small_request_with_the_model() {
+        let (endpoint, requests) = mock_server(vec![completion(json!([]))]).await;
+        let config = LlmConfig {
+            enabled: true,
+            endpoint,
+            model: "google/gemma-4-12b".to_owned(),
+            ..LlmConfig::default()
+        };
+
+        LlmChecker::default().warm_up(&config).await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("POST /v1/chat/completions "));
+        let body = request_json(&requests[0]);
+        assert_eq!(body["model"], "google/gemma-4-12b");
+        assert_eq!(body["reasoning_effort"], "none");
+        assert_eq!(body["max_tokens"], 1);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn warm_up_body_omits_empty_optional_fields() {
+        let config = LlmConfig {
+            reasoning_effort: String::new(),
+            ..LlmConfig::default()
+        };
+
+        let body = warm_up_body(&config);
+
+        assert!(body.get("model").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_warm_up_returns_an_error() {
+        let config = LlmConfig {
+            enabled: true,
+            // Nothing listens on port 9 (discard) on a normal machine.
+            endpoint: "http://127.0.0.1:9/v1/chat/completions".to_owned(),
+            timeout_ms: 2_000,
+            ..LlmConfig::default()
+        };
+
+        assert!(LlmChecker::default().warm_up(&config).await.is_err());
     }
 }
