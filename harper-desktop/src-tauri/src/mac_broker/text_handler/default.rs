@@ -29,13 +29,26 @@ impl TextHandler for DefaultTextHandler {
         let current = self.read_text(target)?;
         let plan = plan_edit(snapshot, &current, span, suggestion).ok_or("stale suggestion")?;
         if plan.changes_nothing() {
+            eprintln!("Apply suggestion: the text already has the suggestion");
             return Ok(());
         }
         let element = &target.element;
-        let path = choose_write_path(
-            select_planned_range(target.pid, element, &current, &plan),
-            text_input(element),
-            &current,
+        let selection = select_planned_range(target.pid, element, &current, &plan);
+        let selection_note = match &selection {
+            Ok((_, range)) => format!("at {}+{}", range.location, range.length),
+            Err(error) => format!("not confirmed ({error})"),
+        };
+        let input = text_input(element);
+        let path = choose_write_path(selection, input, &current);
+        let path_name = match &path {
+            WritePath::SelectedText(_) => "selected text",
+            WritePath::Keyboard(_) => "keyboard",
+            WritePath::WholeValue(_) => "whole value",
+            WritePath::Refuse(_) => "refused",
+        };
+        eprintln!(
+            "Apply suggestion in pid {}: selection {selection_note}, input {input:?}, path {path_name}",
+            target.pid
         );
         match path {
             WritePath::SelectedText((_, range)) => {

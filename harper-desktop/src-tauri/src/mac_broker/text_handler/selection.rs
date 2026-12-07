@@ -195,11 +195,8 @@ pub fn text_input(element: &AXUIElement) -> TextInput {
             .is_settable(&AXAttribute::<CFType>::new(&CFString::new(name)))
             .unwrap_or(false)
     };
-    if settable(kAXSelectedTextAttribute) {
-        TextInput::SelectedText
-    } else if settable("AXSelectedTextMarkerRange") {
-        TextInput::TypedText
-    } else {
-        TextInput::None
-    }
+    TextInput::from_settable(
+        settable(kAXSelectedTextAttribute),
+        settable("AXSelectedTextMarkerRange"),
+    )
 }
