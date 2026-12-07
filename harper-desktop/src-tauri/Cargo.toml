@@ -53,6 +53,7 @@ objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "libc",
+    "NSAppearance",
     "NSApplication",
     "NSImage",
     "NSRunningApplication",
@@ -62,6 +63,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
 ] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSArray",
     "NSData",
     "NSGeometry",
     "objc2-core-foundation",

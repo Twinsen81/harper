@@ -60,8 +60,10 @@ impl Window {
         event_loop: &ActiveEventLoop,
         monitor: MonitorHandle,
         visible: bool,
+        theme: egui::Theme,
     ) -> Result<Self, Error> {
         let context = super::fonts::context();
+        context.set_theme(theme);
         let (position, size) = monitor_bounds(&monitor);
         let attributes = WinitWindow::default_attributes()
             .with_title("Harper")
@@ -129,6 +131,14 @@ impl Window {
 
     pub fn request_redraw(&self) {
         self.inner.request_redraw();
+    }
+
+    /// Selects the light or dark egui style and popup palette for the next frames.
+    ///
+    /// This fixed theme replaces egui's own system theme detection, so every window uses the
+    /// appearance that the window manager reads.
+    pub fn set_theme(&self, theme: egui::Theme) {
+        self.egui_state.egui_ctx().set_theme(theme);
     }
 
     /// Restore overlays without making them key or interrupting typing in the underlying app.
