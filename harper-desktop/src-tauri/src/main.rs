@@ -49,6 +49,7 @@ pub mod communication;
 pub mod config;
 mod debounce;
 mod desktop_updater;
+mod fix_all;
 pub mod highlighter;
 pub mod highlighter_service;
 pub mod lint_kind_color;

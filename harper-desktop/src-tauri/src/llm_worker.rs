@@ -11,23 +11,28 @@
 //! lints change, so most frames do not build a [`Document`].
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use harper_core::linting::Lint;
 use harper_core::spell::{Dictionary, MutableDictionary};
 use harper_core::{Dialect, Document, IgnoredLints};
-use harper_llm::{LLM_ORIGIN_TAG, LlmChecker, LlmConfig, batches};
+use harper_llm::{LLM_ORIGIN_TAG, LlmChecker, LlmConfig, batches, sentences};
 use serde::Serialize;
 use tokio::runtime::{Builder, Runtime};
 
 use crate::config::{Config, LlmSettings};
+use crate::fix_all::{LlmSentence, LlmState};
 
 /// Shorter sentences are not sent: in chat apps they are mostly greetings and short answers.
 const MIN_SENTENCE_CHARS: usize = 15;
 
 /// After a failed request, no new requests are sent for this time.
 const RETRY_DELAY: Duration = Duration::from_secs(10);
+
+/// "Fix all" waits at most this time for the LLM. After it, the LLM counts as not available.
+const FIX_ALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// When more texts than this are kept, the old ones are removed.
 ///
@@ -44,6 +49,16 @@ pub struct LlmWorker {
     ignored_epoch: u64,
     /// No requests are sent before this time.
     retry_after: Arc<Mutex<Option<Instant>>>,
+    /// The number of failed requests since the start.
+    failures: Arc<AtomicU64>,
+}
+
+/// The LLM side of one "Fix all" request (see [`LlmWorker::fix_all_state`]).
+pub struct FixAllCheck {
+    started: Instant,
+    failures_at_start: u64,
+    /// The checker's generation at the last lookup.
+    last_generation: Option<u64>,
 }
 
 struct TextState {
@@ -77,6 +92,7 @@ impl LlmWorker {
             texts: HashMap::new(),
             ignored_epoch: 0,
             retry_after: Default::default(),
+            failures: Default::default(),
         }
     }
 
@@ -111,6 +127,7 @@ impl LlmWorker {
             dialect,
         };
 
+        let may_send = self.may_send();
         let state = match self.texts.get_mut(text) {
             Some(state) => state,
             None => self
@@ -140,56 +157,115 @@ impl LlmWorker {
         }
 
         let is_idle = state.first_seen.elapsed() >= Duration::from_millis(settings.idle_ms);
-        let may_send = self
-            .retry_after
+        // The sentences come back as `missing` only after a failed request and a new lookup.
+        let missing = if is_idle && may_send {
+            std::mem::take(&mut state.missing)
+        } else {
+            Vec::new()
+        };
+        let lints = state.lints.clone();
+
+        if !missing.is_empty() {
+            self.send(&settings.check, dialect, missing);
+        }
+
+        lints
+    }
+
+    /// Starts the LLM side of one "Fix all" request.
+    pub fn start_fix_all(&self) -> FixAllCheck {
+        FixAllCheck {
+            started: Instant::now(),
+            failures_at_start: self.failures.load(Ordering::SeqCst),
+            last_generation: None,
+        }
+    }
+
+    /// Returns what the LLM check knows about the text of `make_document` for "Fix all": each sentence of the text
+    /// (also the short ones that [`Self::lints`] does not send) with its cache status, and all
+    /// LLM lints of the checked sentences without the ignored lints.
+    ///
+    /// The LLM is not available when the check is off, when a request failed shortly before
+    /// the start or after it, or after [`FIX_ALL_TIMEOUT`]. Returns `None` when nothing changed
+    /// since the last call for `check`: no new result is in the cache.
+    pub fn fix_all_state(
+        &self,
+        check: &mut FixAllCheck,
+        settings: &LlmSettings,
+        dialect: Dialect,
+        ignored_lints: &IgnoredLints,
+        make_document: impl FnOnce() -> Document,
+    ) -> Option<LlmState> {
+        if !settings.check.enabled
+            || !self.may_send()
+            || self.failures.load(Ordering::SeqCst) != check.failures_at_start
+            || check.started.elapsed() >= FIX_ALL_TIMEOUT
+        {
+            return Some(LlmState::Unavailable);
+        }
+
+        let generation = self.checker.generation();
+        if check.last_generation == Some(generation) {
+            return None;
+        }
+        check.last_generation = Some(generation);
+
+        let document = make_document();
+        let lookup = self.checker.lookup(&settings.check, dialect, &document);
+        let mut lints = lookup.lints;
+        ignored_lints.remove_ignored(&mut lints, &document);
+
+        let sentences = sentences(&document, &settings.check)
+            .into_iter()
+            .map(|sentence| LlmSentence {
+                checked: !lookup.missing.contains(&sentence.text),
+                span: sentence.span,
+                text: sentence.text,
+            })
+            .collect();
+
+        Some(LlmState::Available { sentences, lints })
+    }
+
+    /// Sends `sentences` to the LLM at once: no idle wait and no minimum length, because the
+    /// user asked for the check. Sentences that a request checks now are not sent again.
+    pub fn check_now(&self, settings: &LlmSettings, dialect: Dialect, sentences: Vec<String>) {
+        if settings.check.enabled && self.may_send() {
+            self.send(&settings.check, dialect, sentences);
+        }
+    }
+
+    /// Whether requests may be sent: no request failed in the last [`RETRY_DELAY`].
+    fn may_send(&self) -> bool {
+        self.retry_after
             .lock()
             .unwrap()
-            .is_none_or(|time| Instant::now() >= time);
+            .is_none_or(|time| Instant::now() >= time)
+    }
 
-        if is_idle && may_send && !state.missing.is_empty() {
-            // The sentences come back as `missing` only after a failed request and a new lookup.
-            let missing = std::mem::take(&mut state.missing);
-            send(
-                &self.runtime,
-                &self.checker,
-                &self.retry_after,
-                &settings.check,
-                dialect,
-                missing,
-            );
+    /// Checks the sentences on the background runtime. The results go to the checker's cache.
+    fn send(&self, config: &LlmConfig, dialect: Dialect, sentences: Vec<String>) {
+        let claimed = self.checker.claim(config, dialect, sentences);
+        if claimed.is_empty() {
+            return;
         }
 
-        state.lints.clone()
-    }
-}
+        let checker = self.checker.clone();
+        let retry_after = self.retry_after.clone();
+        let failures = self.failures.clone();
+        let config = config.clone();
 
-/// Checks the sentences on the background runtime. The results go to the checker's cache.
-fn send(
-    runtime: &Runtime,
-    checker: &LlmChecker,
-    retry_after: &Arc<Mutex<Option<Instant>>>,
-    config: &LlmConfig,
-    dialect: Dialect,
-    sentences: Vec<String>,
-) {
-    let claimed = checker.claim(config, dialect, sentences);
-    if claimed.is_empty() {
-        return;
-    }
-
-    let checker = checker.clone();
-    let retry_after = retry_after.clone();
-    let config = config.clone();
-
-    runtime.spawn(async move {
-        for batch in batches(&config, claimed) {
-            // Each failed batch is removed from the pending sentences, so it can be sent again.
-            if let Err(error) = checker.check_batch(&config, dialect, batch).await {
-                eprintln!("LLM check failed: {error:#}");
-                *retry_after.lock().unwrap() = Some(Instant::now() + RETRY_DELAY);
+        self.runtime.spawn(async move {
+            for batch in batches(&config, claimed) {
+                // Each failed batch is removed from the pending sentences, so it can be sent again.
+                if let Err(error) = checker.check_batch(&config, dialect, batch).await {
+                    eprintln!("LLM check failed: {error:#}");
+                    *retry_after.lock().unwrap() = Some(Instant::now() + RETRY_DELAY);
+                    failures.fetch_add(1, Ordering::SeqCst);
+                }
             }
-        }
-    });
+        });
+    }
 }
 
 /// Adds the LLM lints to Harper's lints. An LLM lint that overlaps a Harper lint is dropped:
@@ -685,6 +761,130 @@ mod tests {
         assert!(listener.accept().is_err());
         // No runtime was started.
         assert!(check.worker.is_none());
+    }
+
+    /// Calls [`LlmWorker::fix_all_state`] until `done` accepts the state (at most five seconds).
+    fn fix_all_state_until(
+        worker: &LlmWorker,
+        check: &mut FixAllCheck,
+        settings: &LlmSettings,
+        text: &str,
+        done: impl Fn(&LlmState) -> bool,
+    ) -> LlmState {
+        let started = Instant::now();
+        let mut last = None;
+
+        loop {
+            if let Some(state) = worker.fix_all_state(
+                check,
+                settings,
+                Dialect::American,
+                &IgnoredLints::new(),
+                || Document::new_markdown_default_curated(text),
+            ) {
+                last = Some(state);
+            }
+            if last.as_ref().is_some_and(&done) || started.elapsed() > Duration::from_secs(5) {
+                return last.expect("no state");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn is_checked(state: &LlmState) -> bool {
+        matches!(state, LlmState::Available { sentences, .. } if sentences.iter().all(|s| s.checked))
+    }
+
+    #[test]
+    fn fix_all_sends_a_short_missing_sentence_at_once() {
+        // Shorter than `MIN_SENTENCE_CHARS`, and the text is never idle.
+        let text = "We goed home.";
+        let (endpoint, requests) = mock_server("We went home.");
+        let mut settings = enabled_settings();
+        settings.check.endpoint = endpoint;
+        settings.check.timeout_ms = 5_000;
+        let worker = LlmWorker::new();
+        let mut check = worker.start_fix_all();
+
+        let state = fix_all_state_until(&worker, &mut check, &settings, text, |_| true);
+        let LlmState::Available { sentences, lints } = state else {
+            panic!("the LLM must be available");
+        };
+        assert_eq!(sentences.len(), 1);
+        assert_eq!(sentences[0].text, text);
+        assert!(!sentences[0].checked);
+        assert!(lints.is_empty());
+
+        worker.check_now(&settings, Dialect::American, vec![text.to_owned()]);
+        let state = fix_all_state_until(&worker, &mut check, &settings, text, is_checked);
+
+        let LlmState::Available { lints, .. } = state else {
+            panic!("the LLM must be available");
+        };
+        assert_eq!(lints.len(), 1);
+        assert_eq!(
+            lints[0].suggestions,
+            vec![Suggestion::ReplaceWith("went".chars().collect())]
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn fix_all_state_does_not_change_without_new_results() {
+        let text = "Yesterday we go to the office.";
+        let settings = enabled_settings();
+        let worker = LlmWorker::new();
+        let mut check = worker.start_fix_all();
+        let run = |check: &mut FixAllCheck| {
+            worker.fix_all_state(
+                check,
+                &settings,
+                Dialect::American,
+                &IgnoredLints::new(),
+                || Document::new_markdown_default_curated(text),
+            )
+        };
+
+        assert!(run(&mut check).is_some());
+        assert!(run(&mut check).is_none());
+    }
+
+    #[test]
+    fn fix_all_failure_makes_the_llm_unavailable() {
+        let text = "We goed home.";
+        // Nothing listens on port 9 (discard).
+        let settings = enabled_settings();
+        let worker = LlmWorker::new();
+        let mut check = worker.start_fix_all();
+
+        worker.check_now(&settings, Dialect::American, vec![text.to_owned()]);
+        let state = fix_all_state_until(&worker, &mut check, &settings, text, |state| {
+            *state == LlmState::Unavailable
+        });
+
+        assert_eq!(state, LlmState::Unavailable);
+        // A new request also sees the recent failure.
+        let mut check = worker.start_fix_all();
+        assert_eq!(
+            fix_all_state_until(&worker, &mut check, &settings, text, |_| true),
+            LlmState::Unavailable
+        );
+    }
+
+    #[test]
+    fn fix_all_with_the_check_off_is_unavailable() {
+        let worker = LlmWorker::new();
+        let mut check = worker.start_fix_all();
+
+        let state = worker.fix_all_state(
+            &mut check,
+            &LlmSettings::default(),
+            Dialect::American,
+            &IgnoredLints::new(),
+            || panic!("the document must not be built"),
+        );
+
+        assert_eq!(state, Some(LlmState::Unavailable));
     }
 
     #[test]
