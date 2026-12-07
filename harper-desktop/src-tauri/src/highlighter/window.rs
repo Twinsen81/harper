@@ -5,7 +5,7 @@ use std::time::Duration;
 use egui_wgpu::wgpu::PresentMode;
 use egui_wgpu::winit::Painter;
 use egui_wgpu::{RendererOptions, WgpuConfiguration, WgpuSetup};
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::{Position, Size};
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::monitor::MonitorHandle;
@@ -30,6 +30,31 @@ pub struct Window {
     viewport_id: egui::ViewportId,
 }
 
+/// Returns the monitor's position and size in the units that place a window exactly on it.
+///
+/// On macOS, these are logical points, the unit of the global screen coordinates. winit on macOS
+/// converts physical values with the scale factor of the main screen when it creates a window, and
+/// with the window's scale factor later. Neither is always this monitor's scale factor, so physical
+/// values can put the window on the wrong monitor when the monitors have different scale factors.
+#[cfg(target_os = "macos")]
+fn monitor_bounds(monitor: &MonitorHandle) -> (Position, Size) {
+    let scale_factor = monitor.scale_factor();
+
+    (
+        Position::Logical(monitor.position().to_logical(scale_factor)),
+        Size::Logical(monitor.size().to_logical(scale_factor)),
+    )
+}
+
+/// Returns the monitor's position and size in the units that place a window exactly on it.
+#[cfg(not(target_os = "macos"))]
+fn monitor_bounds(monitor: &MonitorHandle) -> (Position, Size) {
+    (
+        Position::Physical(monitor.position()),
+        Size::Physical(monitor.size()),
+    )
+}
+
 impl Window {
     pub async fn new(
         event_loop: &ActiveEventLoop,
@@ -37,8 +62,7 @@ impl Window {
         visible: bool,
     ) -> Result<Self, Error> {
         let context = super::fonts::context();
-        let position = monitor.position();
-        let size = monitor.size();
+        let (position, size) = monitor_bounds(&monitor);
         let attributes = WinitWindow::default_attributes()
             .with_title("Harper")
             .with_inner_size(size)
@@ -61,8 +85,8 @@ impl Window {
 
         let window = Arc::new(event_loop.create_window(attributes)?);
 
-        window.set_outer_position(PhysicalPosition::new(position.x, position.y));
-        let _ = window.request_inner_size(PhysicalSize::new(size.width, size.height));
+        window.set_outer_position(position);
+        let _ = window.request_inner_size(size);
         window.set_cursor_hittest(false)?;
         let viewport_id = egui::ViewportId::from_hash_of(window.id());
 
