@@ -325,11 +325,13 @@ Gemma 4 12B finds and it changes correct sentences. It is not integrated into Ha
 It also upgraded `little-cms2` 2.19.1 to 2.20, `brotli` 1.2.0 to 1.2.1, `freetype` 2.14.3 to
 2.15.0, `libunistring` 1.4.2 to 1.5, `fontconfig` 2.18.3 to 2.18.4, `xorgproto` 2025.1 to
 2026.1, `libx11` 1.8.13 to 1.8.14, `libxrender` 0.9.12 to 0.9.13, `cairo` 1.18.4 to 1.18.6 and
-`jpeg-turbo` 3.2.0 to 3.2.1. To remove LanguageTool: `brew uninstall languagetool`, then
-`brew autoremove`. On the test Mac, `brew uses --installed` shows that only `languagetool` and
-`openjdk@17` use the four new dependencies, so `brew autoremove` removes `openjdk@17`,
-`harfbuzz`, `graphite2` and `icu4c@79` (this was not run). The upgrades stay; the
-old versions are still in `/opt/homebrew/Cellar` (`brew list --versions` shows both).
+`jpeg-turbo` 3.2.0 to 3.2.1. To remove LanguageTool: `brew uninstall languagetool`. Homebrew
+7 (7.0.19 on the test Mac) removes unused dependencies on uninstall unless
+`HOMEBREW_NO_AUTOREMOVE` is set (`Library/Homebrew/cmd/uninstall.rb`). On the test Mac,
+`brew uses --installed` shows that only `languagetool` and `openjdk@17` use the four new
+dependencies, so the uninstall also removes `openjdk@17`, `harfbuzz`, `graphite2` and
+`icu4c@79` (this was not run). Set `HOMEBREW_NO_AUTOREMOVE=1` to keep them. The upgrades stay;
+the old versions are still in `/opt/homebrew/Cellar` (`brew list --versions` shows both).
 
 ## How it works
 
