@@ -91,10 +91,15 @@ step "Building Harper Desktop (takes 10-20 minutes the first time)"
   cd harper-desktop
   pnpm install
   # No updater files: they need the official signing key, and this build never updates itself.
-  pnpm tauri build -b app --config '{"bundle":{"createUpdaterArtifacts":false}}' --target aarch64-apple-darwin
+  # Sign the whole bundle ad hoc ("-"). Without it, only the binary has the linker signature,
+  # the bundle does not pass codesign --verify, and macOS may not keep the Accessibility grant.
+  pnpm tauri build -b app \
+    --config '{"bundle":{"createUpdaterArtifacts":false,"macOS":{"signingIdentity":"-"}}}' \
+    --target aarch64-apple-darwin
 )
 app="$repo/harper-desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Harper.app"
 [[ -d "$app" ]] || fail "The build finished, but $app does not exist."
+codesign --verify --deep --strict "$app" || fail "The signature of $app is not valid."
 echo "Built: $app"
 
 if $with_harper_ls; then
@@ -131,7 +136,7 @@ official_backup="$HOME/Applications/Harper-official-backup.app"
 if [[ -d /Applications/Harper.app ]]; then
   # An official release is signed with a Team ID. This build has none (ad-hoc signature).
   # Keep one copy of the official app, so that the user can go back to it (see LLM_FORK.md).
-  team_id="$(codesign -dv /Applications/Harper.app 2>&1 | sed -n 's/^TeamIdentifier=//p')"
+  team_id="$({ codesign -dv /Applications/Harper.app 2>&1 || true; } | sed -n 's/^TeamIdentifier=//p')"
   if [[ -n "$team_id" && "$team_id" != "not set" && ! -e "$official_backup" ]]; then
     mkdir -p "$HOME/Applications"
     ditto /Applications/Harper.app "$official_backup"

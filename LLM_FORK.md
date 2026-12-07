@@ -46,7 +46,7 @@ The script:
 3. With `--setup-model`: installs LM Studio if necessary, downloads the recommended model,
    starts LM Studio's server and loads the model.
 4. Quits Harper, replaces `/Applications/Harper.app` with this build and starts it.
-   If the old app is an official release (signed by the Harper maintainers), the script
+   If the old app is signed with a developer Team ID (an official release is), the script
    first saves a copy at `~/Applications/Harper-official-backup.app`. It does this only
    once and never changes an existing copy. The old app also goes to a temporary folder.
 5. With `--enable-llm`: turns on the AI check in Harper's settings.
@@ -194,8 +194,9 @@ USER). Do not change other settings on the user's Mac.
 
    The output must show fixes "went" and "fixed".
 5. USER: give Harper the Accessibility permission (System Settings > Privacy & Security >
-   Accessibility; if the switch is already on, turn it off and on), then type "Yesterday we go to the office" in an app that Harper checks,
-   for example Notes or Slack, and wait about 2 seconds. "go" must get a suggestion with the
+   Accessibility; if the switch is already on, turn it off and on), then type
+   "Yesterday we go to the office" in an app that Harper checks, for example Notes or Slack,
+   and wait about 2 seconds. "go" must get a suggestion with the
    label "AI".
 6. Tell the user:
    - how to update (the "Update" section);
