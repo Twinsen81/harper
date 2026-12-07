@@ -53,7 +53,8 @@ impl PopupLayout {
 /// One difference from the Chrome extension: when the cards are side by side, the flyout's top
 /// moves down by `sidebar_offset`, the distance from the list card's top. The caller animates this
 /// value toward the suggestion row that the user hovered last. The flyout stays clamped to the
-/// viewport while it moves.
+/// viewport while it moves. When the list opens above the anchor, the flyout also stays above the
+/// list's bottom edge, so it does not cover the anchor's line.
 pub fn popup_layout(
     anchor: &Rect,
     viewport: egui::Rect,
@@ -119,10 +120,19 @@ pub fn popup_layout(
     let flyout_top = if stacked {
         top + list.y + PANEL_GAP
     } else {
+        // When the list opens above the anchor, the flyout must not reach below the list, or it
+        // covers the line with the anchor. A flyout taller than the list then grows upward from
+        // the list's bottom edge.
+        let lowest_bottom = if flipped {
+            (top + list.y).min(viewport.max.y - margin)
+        } else {
+            viewport.max.y - margin
+        };
+
         clamp(
             top + sidebar_offset,
             viewport.min.y + margin,
-            viewport.max.y - flyout.y - margin,
+            lowest_bottom - flyout.y,
         )
     };
 
@@ -236,6 +246,85 @@ mod tests {
         let layout = popup_layout(&anchor, viewport(1000.0, 1000.0), LIST, FLYOUT, 0.0);
 
         assert_eq!(layout.list.bottom(), 950.0 - ANCHOR_GAP);
+    }
+
+    #[test]
+    fn short_flyout_near_bottom_stays_next_to_list() {
+        // A word in a chat's message field, near the bottom of the screen.
+        let anchor = Rect::new(50.0, 950.0, 30.0, 12.0);
+        let tall_flyout = egui::vec2(192.0, 400.0);
+        let short_flyout = egui::vec2(192.0, 90.0);
+
+        let tall = popup_layout(&anchor, viewport(1000.0, 1000.0), LIST, tall_flyout, 0.0);
+        let short = popup_layout(&anchor, viewport(1000.0, 1000.0), LIST, short_flyout, 0.0);
+
+        assert_eq!(tall.flyout.bottom(), tall.list.bottom());
+        assert_eq!(short.flyout.top(), short.list.top());
+        assert!(short.flyout.bottom() <= short.list.bottom());
+    }
+
+    #[test]
+    fn tall_flyout_of_flipped_popup_grows_up_from_list_bottom() {
+        let anchor = Rect::new(50.0, 950.0, 30.0, 12.0);
+
+        for sidebar_offset in [0.0, 30.0, 95.0] {
+            let layout = popup_layout(
+                &anchor,
+                viewport(1000.0, 1000.0),
+                LIST,
+                FLYOUT,
+                sidebar_offset,
+            );
+
+            assert_eq!(layout.list.bottom(), 950.0 - ANCHOR_GAP);
+            assert_eq!(layout.flyout.bottom(), layout.list.bottom());
+            assert_eq!(layout.flyout.size(), FLYOUT);
+        }
+    }
+
+    #[test]
+    fn short_flyout_of_flipped_popup_follows_hovered_row() {
+        let anchor = Rect::new(50.0, 950.0, 30.0, 12.0);
+        let tall_list = egui::vec2(212.0, 300.0);
+        let short_flyout = egui::vec2(192.0, 80.0);
+
+        for sidebar_offset in [0.0, 40.0, 150.0] {
+            let layout = popup_layout(
+                &anchor,
+                viewport(1000.0, 1000.0),
+                tall_list,
+                short_flyout,
+                sidebar_offset,
+            );
+
+            assert_eq!(layout.flyout.top(), layout.list.top() + sidebar_offset);
+        }
+    }
+
+    #[test]
+    fn short_flyout_of_flipped_popup_stops_at_list_bottom() {
+        let anchor = Rect::new(50.0, 950.0, 30.0, 12.0);
+        let tall_list = egui::vec2(212.0, 300.0);
+        let short_flyout = egui::vec2(192.0, 80.0);
+
+        let layout = popup_layout(
+            &anchor,
+            viewport(1000.0, 1000.0),
+            tall_list,
+            short_flyout,
+            280.0,
+        );
+
+        assert_eq!(layout.flyout.bottom(), layout.list.bottom());
+    }
+
+    #[test]
+    fn stacked_flipped_popup_keeps_flyout_below_list() {
+        let anchor = Rect::new(50.0, 950.0, 30.0, 12.0);
+        let layout = popup_layout(&anchor, viewport(400.0, 1000.0), LIST, FLYOUT, 60.0);
+
+        assert_eq!(layout.flyout.top(), layout.list.bottom() + PANEL_GAP);
+        assert_eq!(layout.flyout.bottom(), 950.0 - ANCHOR_GAP);
     }
 
     #[test]
