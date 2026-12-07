@@ -62,6 +62,15 @@ impl DebounceState {
         self.last_lints = lints.clone();
     }
 
+    /// Makes the next [`Self::status`] of an unchanged text lint again, without the debounce
+    /// delay. Call this when the linter, the dictionary or the ignored lints change.
+    ///
+    /// The last lints stay. Until the text is linted again, they are returned as cached lints,
+    /// so the highlights do not disappear for one frame.
+    pub fn invalidate(&mut self) {
+        self.last_linted_text = None;
+    }
+
     /// Returns the last lints, moved to the same words in `text`.
     ///
     /// Until the debounce delay ends, the cached lints belong to an older text. The lints
@@ -186,6 +195,54 @@ mod tests {
         let mut state = linted("Yest we", &[(0, 4)]);
 
         assert!(cached_spans(state.status("Yeste we", DEBOUNCE_MS)).is_empty());
+    }
+
+    fn is_ready(status: DebounceStatus) -> bool {
+        matches!(status, DebounceStatus::Ready)
+    }
+
+    #[test]
+    fn linted_text_stays_cached() {
+        let mut state = linted("teh cat", &[(0, 3)]);
+        std::thread::sleep(Duration::from_millis(DEBOUNCE_MS + 10));
+
+        assert!(!is_ready(state.status("teh cat", DEBOUNCE_MS)));
+    }
+
+    #[test]
+    fn invalidated_text_is_linted_again_without_an_edit() {
+        let mut state = linted("teh cat", &[(0, 3)]);
+        std::thread::sleep(Duration::from_millis(DEBOUNCE_MS + 10));
+
+        state.invalidate();
+
+        assert!(is_ready(state.status("teh cat", DEBOUNCE_MS)));
+    }
+
+    #[test]
+    fn invalidated_text_keeps_its_lints_until_the_debounce_delay_ends() {
+        let mut state = linted("teh cat", &[(0, 3)]);
+
+        state.invalidate();
+
+        // A long delay, so that a slow test run cannot end it.
+        let long_debounce_ms = 60_000;
+        assert_eq!(
+            cached_spans(state.status("teh cat", long_debounce_ms)),
+            [(0, 3)]
+        );
+    }
+
+    #[test]
+    fn new_lints_replace_the_invalidated_lints() {
+        let mut state = linted("teh cat", &[(0, 3)]);
+        std::thread::sleep(Duration::from_millis(DEBOUNCE_MS + 10));
+
+        state.invalidate();
+        assert!(is_ready(state.status("teh cat", DEBOUNCE_MS)));
+        state.store_lints("teh cat", DEBOUNCE_MS, &lints_at(&[]));
+
+        assert!(cached_spans(state.status("teh cat", DEBOUNCE_MS)).is_empty());
     }
 
     #[test]
