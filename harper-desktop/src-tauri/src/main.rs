@@ -13,7 +13,7 @@ use crate::args::{Args, Command};
 use crate::communication::{Client, ProtocolError};
 use crate::config::{Config, Integration, LlmSettings, OnboardingState};
 use crate::debounce::{DebounceState, DebounceStatus};
-use crate::llm_worker::{LlmWorker, merge_llm_lints};
+use crate::llm_worker::{EditorLlmCheck, LlmWorker, merge_llm_lints};
 use clap::Parser;
 use harper_core::{
     DictWordMetadata, Document, IgnoredLints,
@@ -202,6 +202,9 @@ pub fn run_tauri() {
         .manage(desktop_updater::DesktopUpdater::default())
         .manage(RwLock::new(broker))
         .manage(async_runtime)
+        // PROTOTYPE: the LLM check of the editor window. Its cache is not shared with the
+        // highlighter, which is a separate process.
+        .manage(StdMutex::new(EditorLlmCheck::new()))
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
