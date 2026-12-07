@@ -33,7 +33,11 @@ pub trait OsBroker {
 
     /// Get the actionable lint boxes from the OS, provided a linting source.
     ///
-    /// `None` means the accessibility read failed and the last successful result should be retained.
+    /// `None` means the accessibility read of the focused field failed and the last successful
+    /// result should be retained. A broker returns `None` only while the retained result still
+    /// belongs to the focused field. When the focus moves to another app or field and its text
+    /// cannot be read, the broker returns an empty list, so the old highlights do not stay on top
+    /// of the new target.
     fn get_boxes(
         &mut self,
         lint_text: &mut dyn FnMut(&str) -> BTreeMap<String, Vec<Lint>>,
