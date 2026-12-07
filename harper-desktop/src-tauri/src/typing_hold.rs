@@ -28,8 +28,10 @@ pub struct TextEdit {
     old_end: usize,
     /// The end of the inserted chars in the new text.
     new_end: usize,
-    /// All removed and inserted chars are whitespace. The user is between words.
-    only_whitespace: bool,
+    /// All removed and inserted chars are whitespace, and whitespace stays at the edit point
+    /// in the new text. The user is between words. A deleted space that joins two words is
+    /// not between words.
+    between_words: bool,
     /// Nothing was removed, and all inserted chars separate words (whitespace or
     /// punctuation). The words before and after the edit do not change.
     inserts_separator: bool,
@@ -47,9 +49,19 @@ impl TextEdit {
         let removed = || old.chars().skip(edit.start).take(edit.removed_len());
         let inserted = || new.chars().skip(edit.start).take(edit.inserted_len());
 
+        let is_whitespace_at = |index: Option<usize>| {
+            index
+                .and_then(|index| new.chars().nth(index))
+                .is_some_and(char::is_whitespace)
+        };
+        let whitespace_stays = edit.inserted_len() > 0
+            || is_whitespace_at(edit.start.checked_sub(1))
+            || is_whitespace_at(Some(edit.new_end));
+
         Self {
-            only_whitespace: !edit.is_empty()
-                && removed().chain(inserted()).all(char::is_whitespace),
+            between_words: !edit.is_empty()
+                && removed().chain(inserted()).all(char::is_whitespace)
+                && whitespace_stays,
             inserts_separator: edit.removed_len() == 0
                 && edit.inserted_len() > 0
                 && inserted().all(is_separator),
@@ -79,7 +91,7 @@ impl TextEdit {
             start: prefix,
             old_end: old_len - suffix,
             new_end: new_len - suffix,
-            only_whitespace: false,
+            between_words: false,
             inserts_separator: false,
         }
     }
@@ -170,9 +182,9 @@ impl TypingHold {
         }
 
         let edit = TextEdit::between(last_text, text);
-        // A whitespace-only edit leaves the word. The common prefix can also place it after
-        // a run of equal spaces, at the start of the next word.
-        let is_typing = !edit.only_whitespace
+        // An edit between words leaves the word. The common prefix can also place it after a
+        // run of equal spaces, at the start of the next word.
+        let is_typing = !edit.between_words
             && edit.removed_len() <= MAX_TYPING_EDIT_CHARS
             && edit.inserted_len() <= MAX_TYPING_EDIT_CHARS;
 
@@ -241,17 +253,22 @@ mod tests {
     #[test]
     fn edit_kinds() {
         let space = TextEdit::between("word next", "word  next");
-        assert!(space.only_whitespace && space.inserts_separator);
+        assert!(space.between_words && space.inserts_separator);
 
         let comma = TextEdit::between("Yesterdy", "Yesterdy,");
-        assert!(!comma.only_whitespace && comma.inserts_separator);
+        assert!(!comma.between_words && comma.inserts_separator);
 
         let deleted_space = TextEdit::between("word  next", "word next");
-        assert!(deleted_space.only_whitespace && !deleted_space.inserts_separator);
+        assert!(deleted_space.between_words && !deleted_space.inserts_separator);
+
+        for (old, new) in [("word nxt", "wordnxt"), ("word ", "word")] {
+            let edit = TextEdit::between(old, new);
+            assert!(!edit.between_words && !edit.inserts_separator, "{new}");
+        }
 
         for (old, new) in [("Yest", "Yeste"), ("don", "don'"), ("well", "well-")] {
             let edit = TextEdit::between(old, new);
-            assert!(!edit.only_whitespace && !edit.inserts_separator, "{new}");
+            assert!(!edit.between_words && !edit.inserts_separator, "{new}");
         }
     }
 
@@ -404,6 +421,16 @@ mod tests {
         let mut lints = single_rule(vec![lint_at(5, 8)]);
         hold.hold("word nxt", &mut lints, now);
         assert_eq!(spans(&lints), [(5, 8)]);
+    }
+
+    #[test]
+    fn deleted_space_that_joins_two_words_holds_the_new_word() {
+        let mut hold = TypingHold::default();
+        let now = type_texts(&mut hold, &["word nxt"]);
+
+        let mut lints = single_rule(vec![lint_at(0, 7)]);
+        hold.hold("wordnxt", &mut lints, now);
+        assert!(spans(&lints).is_empty());
     }
 
     #[test]
