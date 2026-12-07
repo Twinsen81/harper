@@ -46,6 +46,9 @@ body.settings-view {
 	--settings-hover-faint: rgba(0, 0, 0, 0.025);
 	--settings-hover-strong: rgba(0, 0, 0, 0.045);
 	--settings-toggle-off: #d4cfc4;
+	--settings-checkbox-line: rgba(0, 0, 0, 0.25);
+	--settings-icon-hover: rgba(0, 0, 0, 0.06);
+	--settings-danger-wash: rgba(180, 35, 24, 0.08);
 	--settings-primary-bg: linear-gradient(180deg, #d98b3a 0%, #b06a1b 100%);
 	--settings-progress-bg: linear-gradient(90deg, #d98b3a 0%, #b06a1b 100%);
 	--settings-amber-wash: rgba(217, 139, 58, 0.04);
@@ -110,14 +113,18 @@ body.settings-view {
 	--settings-line: rgba(255, 255, 255, 0.08);
 	--settings-line-strong: rgba(255, 255, 255, 0.14);
 	--settings-line-heavy: rgba(255, 255, 255, 0.24);
+	--settings-accent: #2a71da;
 	--settings-accent-ink: #7aa7f5;
-	--settings-on-color-muted: rgba(255, 255, 255, 0.94);
+	--settings-on-color-muted: rgba(255, 255, 255, 0.98);
 	--settings-fill: rgba(255, 255, 255, 0.1);
 	--settings-fill-soft: rgba(255, 255, 255, 0.08);
 	--settings-hover: rgba(255, 255, 255, 0.06);
 	--settings-hover-faint: rgba(255, 255, 255, 0.04);
 	--settings-hover-strong: rgba(255, 255, 255, 0.07);
 	--settings-toggle-off: #78716a;
+	--settings-checkbox-line: rgba(255, 255, 255, 0.4);
+	--settings-icon-hover: rgba(255, 255, 255, 0.08);
+	--settings-danger-wash: rgba(255, 143, 128, 0.12);
 	--settings-amber-wash: rgba(232, 163, 92, 0.08);
 	--settings-amber-wash-strong: rgba(232, 163, 92, 0.12);
 	--settings-amber-tint: rgba(232, 163, 92, 0.18);
@@ -1094,9 +1101,30 @@ em,
 	border-top: 0.5px solid var(--settings-modal-divider);
 }
 
-/* The shared Toggle hard-codes its off track color. Give it the Settings variable. */
+/*
+ * Shared components (packages/components) with hard-coded light colors and no dark variant.
+ * These rules give them the Settings variables. The light values are the same colors.
+ */
 body.settings-view .toggle:not(.checked) {
 	background: var(--settings-toggle-off);
+}
+
+body.settings-view .checkbox:not(.checked) {
+	border-color: var(--settings-checkbox-line);
+	background: var(--settings-bg-field);
+}
+
+body.settings-view .list-card {
+	background: var(--settings-bg-card);
+}
+
+body.settings-view .icon-button:not(.danger):hover {
+	background: var(--settings-icon-hover);
+}
+
+body.settings-view .icon-button.danger:hover {
+	background: var(--settings-danger-wash);
+	color: var(--settings-danger);
 }
 
 @media (max-width: 820px) {
