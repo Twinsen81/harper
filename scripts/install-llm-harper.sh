@@ -9,6 +9,10 @@
 #                      load it, and start the LM Studio server.
 #   --enable-llm       Turn on the AI check in Harper's settings and set the model name.
 #                      Needs --setup-model, or a model name in HARPER_LLM_MODEL.
+#   --setup-signing    Create a local code-signing certificate in the login keychain, if it
+#                      is missing. Every later build is signed with it, so macOS keeps the
+#                      Accessibility permission after an update. Name of the certificate:
+#                      "Harper Local Signing", or the value of HARPER_SIGNING_IDENTITY.
 #   -h, --help         Show this help.
 set -euo pipefail
 
@@ -16,6 +20,7 @@ build_only=false
 with_harper_ls=false
 setup_model=false
 enable_llm=false
+setup_signing=false
 
 for arg in "$@"; do
   case "$arg" in
@@ -23,7 +28,8 @@ for arg in "$@"; do
     --with-harper-ls) with_harper_ls=true ;;
     --setup-model) setup_model=true ;;
     --enable-llm) enable_llm=true ;;
-    -h | --help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --setup-signing) setup_signing=true ;;
+    -h | --help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -31,6 +37,43 @@ done
 step() { printf '\n==> %s\n' "$*"; }
 fail() { printf '\nError: %s\n' "$*" >&2; exit 1; }
 has() { command -v "$1" >/dev/null 2>&1; }
+
+# An ad-hoc signature identifies the app only by a hash of its binary, so macOS treats each
+# build as a new app and drops the Accessibility permission. A certificate gives a stable
+# identity: the app ID plus the certificate.
+signing_identity="${HARPER_SIGNING_IDENTITY:-Harper Local Signing}"
+keychain="$HOME/Library/Keychains/login.keychain-db"
+
+has_signing_identity() {
+  security find-identity -p codesigning "$keychain" 2>/dev/null | grep -qF "\"$signing_identity\""
+}
+
+# Self-signed, valid for 10 years. The private key stays in the login keychain, and only
+# codesign may use it. The certificate is not trusted for anything else.
+create_signing_identity() {
+  local dir pass
+  dir="$(umask 077 && mktemp -d)"
+  pass="$(/usr/bin/openssl rand -hex 16)"
+  cat >"$dir/cert.cnf" <<EOF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $signing_identity
+[ext]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+EOF
+  # macOS's LibreSSL writes a PKCS#12 file that `security import` can read.
+  /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$dir/cert.cnf" \
+    -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
+  /usr/bin/openssl pkcs12 -export -inkey "$dir/key.pem" -in "$dir/cert.pem" \
+    -name "$signing_identity" -out "$dir/cert.p12" -passout "pass:$pass"
+  security import "$dir/cert.p12" -k "$keychain" -P "$pass" -T /usr/bin/codesign >/dev/null
+  rm -rf "$dir"
+}
 
 if $enable_llm && ! $setup_model && [[ -z "${HARPER_LLM_MODEL:-}" ]]; then
   fail "--enable-llm needs --setup-model or HARPER_LLM_MODEL."
@@ -57,6 +100,17 @@ fi
 step "Checking the build tools"
 xcode-select -p >/dev/null 2>&1 || fail "Install the Xcode Command Line Tools first: xcode-select --install"
 has brew || fail "Install Homebrew first: https://brew.sh"
+
+if $setup_signing; then
+  step "Checking the signing certificate"
+  if has_signing_identity; then
+    echo "\"$signing_identity\" already exists."
+  else
+    create_signing_identity
+    has_signing_identity || fail "Could not create the signing certificate \"$signing_identity\"."
+    echo "Created \"$signing_identity\" in the login keychain."
+  fi
+fi
 
 if ! has cargo; then
   [[ -x "$HOME/.cargo/bin/cargo" ]] || {
@@ -99,6 +153,13 @@ step "Building Harper Desktop (takes 10-20 minutes the first time)"
 )
 app="$repo/harper-desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Harper.app"
 [[ -d "$app" ]] || fail "The build finished, but $app does not exist."
+if has_signing_identity; then
+  codesign --force --deep --sign "$signing_identity" "$app"
+  echo "Signed with \"$signing_identity\". macOS keeps the Accessibility permission after updates."
+else
+  echo "Signed ad hoc. Run the script once with --setup-signing, so that macOS keeps the"
+  echo "Accessibility permission after updates."
+fi
 codesign --verify --deep --strict "$app" || fail "The signature of $app is not valid."
 echo "Built: $app"
 
@@ -178,8 +239,9 @@ step "Done"
 cat <<EOF
 Next steps:
   1. If macOS asks, give Harper the Accessibility permission
-     (System Settings > Privacy & Security > Accessibility). After a rebuild you may need
-     to turn it off and on again.
+     (System Settings > Privacy & Security > Accessibility). With the signing certificate
+     (--setup-signing) you do this once. Without it, after each install: remove Harper
+     from the list and add it again.
   2. Harper > Settings > General > "AI check (prototype)": turn it on, set the model to
      "$model", and click "Test the connection".
   3. Keep LM Studio running with its server started (LM Studio > Developer).

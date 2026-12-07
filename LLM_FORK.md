@@ -36,33 +36,45 @@ What the fork adds to Harper Desktop:
 ```sh
 git clone -b llm-prototype https://github.com/Twinsen81/harper.git harper-llm
 cd harper-llm
-scripts/install-llm-harper.sh --setup-model --enable-llm
+scripts/install-llm-harper.sh --setup-model --enable-llm --setup-signing
 ```
 
 The script:
 
 1. Installs missing build tools (Rust, Node.js, pnpm, just, wasm-pack).
-2. Builds Harper Desktop. The first build takes 10-20 minutes.
-3. With `--setup-model`: installs LM Studio if necessary, downloads the recommended model,
+2. With `--setup-signing`: creates a self-signed code-signing certificate
+   "Harper Local Signing" in the login keychain, if it is missing (valid for 10 years).
+3. Builds Harper Desktop. The first build takes 10-20 minutes. If the certificate exists,
+   the script signs the app with it; otherwise it signs the app ad hoc.
+4. With `--setup-model`: installs LM Studio if necessary, downloads the recommended model,
    starts LM Studio's server and loads the model.
-4. Quits Harper, replaces `/Applications/Harper.app` with this build and starts it.
+5. Quits Harper, replaces `/Applications/Harper.app` with this build and starts it.
    If the old app is signed with a developer Team ID (an official release is), the script
    first saves a copy at `~/Applications/Harper-official-backup.app`. It does this only
    once and never changes an existing copy. The old app also goes to a temporary folder.
-5. With `--enable-llm`: turns on the AI check in Harper's settings.
+6. With `--enable-llm`: turns on the AI check in Harper's settings.
 
 Then:
 
-1. Give Harper the Accessibility permission again: System Settings > Privacy & Security >
-   Accessibility. You must do this after each install. This build has no developer
-   signature, so macOS treats each new build as a different app. If the switch for Harper
-   is already on, turn it off and on. Without the permission, Harper shows no highlights
-   in other apps.
+1. Give Harper the Accessibility permission: System Settings > Privacy & Security >
+   Accessibility. If Harper is already in the list, remove it with "-" and add
+   `/Applications/Harper.app` again with "+". Without the permission, Harper shows no
+   highlights in other apps.
+   - With the signing certificate, you do this once. macOS identifies Harper by the app
+     ID and the certificate, which stay the same in every build.
+   - Without it, you must do this after each install. An ad-hoc signature identifies the
+     app only by a hash of its binary, so macOS treats each new build as a different app.
 2. Open Harper's Settings > General > "AI check (prototype)" and click
    "Test the connection". You should see the corrected test sentence in about 1-5 seconds.
 
 Options of the script: `--build-only`, `--with-harper-ls` (also installs the language
 server for editors), `--help`.
+
+The signing certificate is only for this Mac. Its private key stays in the login keychain,
+and only `codesign` may use it. To use another certificate (for example an Apple
+Development certificate), set `HARPER_SIGNING_IDENTITY` to its name. To delete the
+certificate: `security delete-identity -c "Harper Local Signing"`; later builds are then
+signed ad hoc again.
 
 ## The model
 
@@ -150,7 +162,8 @@ check settings. The login item (`~/Library/LaunchAgents/Harper.plist`) starts
   that it prints. The usual reasons: LM Studio's server did not start within 90 seconds,
   or the model name in Harper's settings is wrong.
 - **Highlights do not appear in any app.** The Accessibility permission is missing, or it
-  belongs to an older build. Turn Harper's switch off and on in System Settings.
+  belongs to an older ad-hoc build. Remove Harper from the list in System Settings and add it
+  again.
 - **The build fails.** Run `scripts/install-llm-harper.sh --build-only` and read the first error.
 
 ## For AI agents: setting this up for a user
@@ -170,7 +183,7 @@ USER). Do not change other settings on the user's Mac.
    ```sh
    git clone -b llm-prototype https://github.com/Twinsen81/harper.git harper-llm
    cd harper-llm
-   scripts/install-llm-harper.sh --setup-model --enable-llm
+   scripts/install-llm-harper.sh --setup-model --enable-llm --setup-signing
    ```
 
    - If the script stops with "Open LM Studio once": USER: open LM Studio, close its
@@ -195,14 +208,15 @@ USER). Do not change other settings on the user's Mac.
 
    The output must show fixes "went" and "fixed".
 5. USER: give Harper the Accessibility permission (System Settings > Privacy & Security >
-   Accessibility; if the switch is already on, turn it off and on), then type
+   Accessibility; if Harper is already in the list, remove it and add it again), then type
    "Yesterday we go to the office" in an app that Harper checks, for example Notes or Slack,
    and wait about 2 seconds. "go" must get a suggestion with the
    label "AI".
 6. Tell the user:
    - how to update (the "Update" section);
    - that this build does not update itself;
-   - that they must give Harper the Accessibility permission again after each install;
+   - that with the signing certificate the Accessibility permission stays after an update,
+     and without it they must give the permission again after each install;
    - how to go back to the official app (the "Go back to the official Harper" section);
    - that LM Studio must run, with its server started, for the AI check. LM Studio has
      options to start at login and to start its server automatically; show the user where
