@@ -197,6 +197,13 @@ export class Client {
 		return await invoke<string>('test_llm_connection', { settings });
 	}
 
+	/** PROTOTYPE: the LLM lints for one text of the editor window that are ready now, in the
+	 * JSON format of harper.js `Lint.from_json`. Starts the LLM check of the text in Rust when
+	 * the text has not changed for `idleMs`. `ignoredLints` comes from `Linter.exportIgnoredLints`. */
+	static async getEditorLlmLints(text: string, ignoredLints: string): Promise<unknown[]> {
+		return await invoke<unknown[]>('get_editor_llm_lints', { text, ignoredLints });
+	}
+
 	/** Check if the app is configured to auto update. */
 	static async getAutoUpdate(): Promise<boolean> {
 		return await invoke<boolean>('get_auto_update');

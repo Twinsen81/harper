@@ -4,6 +4,7 @@ import type { Linter } from 'harper.js';
 import { Editor } from 'harper-editor';
 import { onMount, tick } from 'svelte';
 import { Client } from './client';
+import { withLlmLints } from './llmLinter';
 import 'harper-editor/style.css';
 
 let linter: Linter | null = null;
@@ -17,7 +18,8 @@ onMount(() => {
 		pending = pending
 			.then(async () => {
 				if (!active) return;
-				const next = await Client.createEditorLinter();
+				// PROTOTYPE: the editor also shows the lints of the local LLM check.
+				const next = withLlmLints(await Client.createEditorLinter());
 				if (!active) {
 					await next.dispose();
 					return;
