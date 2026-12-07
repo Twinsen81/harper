@@ -181,9 +181,9 @@ impl LlmWorker {
         }
     }
 
-    /// Returns what the LLM check knows about the text of `make_document` for "Fix all": each sentence of the text
-    /// (also the short ones that [`Self::lints`] does not send) with its cache status, and all
-    /// LLM lints of the checked sentences without the ignored lints.
+    /// Returns what the LLM check knows about the text of `make_document` for "Fix all": each
+    /// sentence of the text (also the short ones that [`Self::lints`] does not send) with its
+    /// cache status, and all LLM lints of the checked sentences without the ignored lints.
     ///
     /// The LLM is not available when the check is off, when a request failed shortly before
     /// the start or after it, or after [`FIX_ALL_TIMEOUT`]. Returns `None` when nothing changed
@@ -792,7 +792,10 @@ mod tests {
     }
 
     fn is_checked(state: &LlmState) -> bool {
-        matches!(state, LlmState::Available { sentences, .. } if sentences.iter().all(|s| s.checked))
+        matches!(
+            state,
+            LlmState::Available { sentences, .. } if sentences.iter().all(|s| s.checked)
+        )
     }
 
     #[test]

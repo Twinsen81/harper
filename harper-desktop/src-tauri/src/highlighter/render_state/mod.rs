@@ -215,6 +215,7 @@ impl RenderState {
     /// visible lints, unless a request already waits. Writes at once when the edits are ready.
     fn start_fix_all(&mut self, index: usize) {
         if self.fix_all.is_some() {
+            eprintln!("Fix all: another request waits, the click is ignored");
             return;
         }
         let Some(source_text) = self.lints().get(index).map(|lint| lint.source_text.clone()) else {
