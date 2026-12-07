@@ -12,7 +12,7 @@ use std::{
 };
 
 /// How long the text must stay unchanged before the lints at the edit point show.
-const TYPING_PAUSE: Duration = Duration::from_millis(400);
+const TYPING_PAUSE: Duration = Duration::from_millis(1000);
 
 /// The largest number of inserted or removed chars that counts as typing. A larger change
 /// (a paste, or focus on another field) holds nothing.
@@ -476,11 +476,11 @@ mod tests {
 
         // Later polls of the same text do not restart the pause.
         let mut lints = single_rule(vec![lint_at(0, 5)]);
-        hold.hold("Yeste", &mut lints, now + Duration::from_millis(200));
+        hold.hold("Yeste", &mut lints, now + TYPING_PAUSE / 2);
         assert!(spans(&lints).is_empty());
 
         let mut lints = single_rule(vec![lint_at(0, 5)]);
-        hold.hold("Yeste", &mut lints, now + Duration::from_millis(400));
+        hold.hold("Yeste", &mut lints, now + TYPING_PAUSE);
         assert_eq!(spans(&lints), [(0, 5)]);
     }
 }

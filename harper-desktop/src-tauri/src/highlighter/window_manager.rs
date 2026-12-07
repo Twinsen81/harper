@@ -420,6 +420,7 @@ impl WindowManagerApp {
                 render_state.click_closes_popup(pos)
             });
         if close {
+            eprintln!("Popup closed by a click outside or by Escape");
             self.render_state.close_popup();
             self.request_redraws();
         }

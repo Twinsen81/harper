@@ -37,7 +37,7 @@ pub enum WritePath<T> {
     /// Replace AXSelectedText in the confirmed selection.
     SelectedText(T),
     /// Type the replacement as native keyboard input into the confirmed selection.
-    /// Chromium, and so every Electron app, has no AXSelectedText setter.
+    /// Used for every web view: Electron editors can accept an AXSelectedText write and ignore it.
     Keyboard(T),
     /// Write the whole AXValue. Web rich-text editors rebuild their content from it
     /// and drop line breaks, so only text without line breaks may take this path.
@@ -51,12 +51,24 @@ pub enum WritePath<T> {
 pub enum TextInput {
     /// AXSelectedText is settable.
     SelectedText,
-    /// AXSelectedText is not settable, but the editor is a web view (Chromium or
-    /// WebKit: AXSelectedTextMarkerRange is settable) that inserts the Unicode
-    /// string of a keyboard event.
+    /// The editor is a web view (Chromium or WebKit: AXSelectedTextMarkerRange is
+    /// settable) that inserts the Unicode string of a keyboard event.
     TypedText,
     /// Neither. Other frameworks can ignore the event string and use the key code.
     None,
+}
+
+impl TextInput {
+    /// A web view always gets typed text. Electron editors such as Conductor report
+    /// AXSelectedText as settable, accept the write without an error, and do not
+    /// change the text.
+    pub fn from_settable(selected_text: bool, selected_text_marker_range: bool) -> Self {
+        match (selected_text, selected_text_marker_range) {
+            (_, true) => Self::TypedText,
+            (true, false) => Self::SelectedText,
+            (false, false) => Self::None,
+        }
+    }
 }
 
 /// Chooses the write path from the result of selecting and confirming the range,
@@ -472,5 +484,16 @@ mod tests {
             prefix_candidates("a\r\nb\u{2028}c\u{2029}d\n"),
             vec!["a\r\nb\u{2028}c\u{2029}d\n", "abcd"]
         );
+    }
+
+    #[test]
+    fn web_views_get_typed_text_even_with_a_settable_selected_text() {
+        assert_eq!(TextInput::from_settable(true, true), TextInput::TypedText);
+        assert_eq!(TextInput::from_settable(false, true), TextInput::TypedText);
+        assert_eq!(
+            TextInput::from_settable(true, false),
+            TextInput::SelectedText
+        );
+        assert_eq!(TextInput::from_settable(false, false), TextInput::None);
     }
 }

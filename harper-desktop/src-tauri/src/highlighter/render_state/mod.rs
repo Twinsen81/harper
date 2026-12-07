@@ -333,6 +333,7 @@ impl RenderState {
                     self.shown_suggestion = Some(suggestion);
                 }
                 Some(LintCardAction::ApplySuggestion(suggestion)) => {
+                    eprintln!("Popup: apply suggestion");
                     if let Some(actionable_lint) = self
                         .last_lints
                         .as_mut()
