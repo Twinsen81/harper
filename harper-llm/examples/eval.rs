@@ -238,6 +238,7 @@ async fn main() -> Result<()> {
         0.0
     };
 
+    let first = request_times.first().copied().unwrap_or_default();
     request_times.sort();
     let median = request_times
         .get(request_times.len() / 2)
@@ -280,6 +281,11 @@ async fn main() -> Result<()> {
         "time:             {:.1} s total, {:.2} s median per batch (with echo retries)",
         total_time.as_secs_f64(),
         median.as_secs_f64()
+    );
+    println!(
+        "                  {:.2} s first request (with a model load if not loaded), {:.2} s per sentence",
+        first.as_secs_f64(),
+        total_time.as_secs_f64() / found.len().max(1) as f64
     );
 
     Ok(())

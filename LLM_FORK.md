@@ -93,7 +93,8 @@ Settings > General > "AI check (prototype)":
 - **Check with a local language model**: on or off.
 - **Endpoint**: `http://localhost:1234/v1/chat/completions` (LM Studio's default). Any server
   with the OpenAI chat completions API works, for example Ollama or llama.cpp's
-  `llama-server`, but only LM Studio was tested.
+  `llama-server`. Harper was tested with LM Studio. Ollama was tested with the eval only
+  (see "Evaluations").
 - **Model**: the model name in LM Studio, for example `google/gemma-4-12b`. If it is set,
   LM Studio loads the model on the first request. If it is empty, Harper uses the model that
   LM Studio has loaded.
@@ -209,6 +210,66 @@ USER). Do not change other settings on the user's Mac.
 
 Do not push to this repository, and do not open pull requests against
 `Automattic/harper` from this branch.
+
+## Evaluations
+
+The test set has 63 sentences with an error and 71 correct sentences
+(`harper-llm/eval/fixtures/`). Run it with
+`cargo run --release -p harper-llm --example eval -- --model <id> --endpoint <url>`.
+
+### Ollama
+
+Tested in December 2026 with Ollama 0.40.21 (`brew install ollama`) on an M5 Max with 48 GB
+of RAM, against LM Studio's Gemma 4 12B MLX 6-bit in the same session. The Ollama server ran
+with `OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve`. Homebrew's
+`brew services` definition for Ollama sets the same two values. A plain `ollama serve` uses an
+f16 KV cache; that was not tested.
+
+| Server and model | Download | Memory | Correct fixes | False positives | Median per batch | Total |
+|---|---|---|---|---|---|---|
+| LM Studio, `google/gemma-4-12b` (MLX 6-bit) | 9.8 GB | 9.8 GB (model size only) | 60 of 63 | 0 of 71 | 3.7-4.1 s | 55-78 s |
+| Ollama, `gemma4:12b-mxfp8` (MLX 8-bit) | 13 GB | 21-22 GB | 61 of 63 | 0 of 71 | 1.7-3.5 s | 31-58 s |
+| Ollama, `gemma4:12b` (MLX 4-bit, nvfp4) | 7.7 GB | 18 GB | 58-59 of 63 | 0 of 71 | 1.5-1.8 s | 22-31 s |
+| Ollama, `gemma4:12b-it-q8_0` (GGUF, llama.cpp) | 13 GB | 13 GB | 59 of 63 | 2 of 71 | 5.0-5.5 s | 76-77 s |
+
+Memory values:
+
+- LM Studio: the SIZE column of `lms ps` (context length 8192). It is the model file size
+  (`lms ls` shows the same 9.76 GB) and does not include runtime buffers. The memory of the
+  LM Studio process was not measured.
+- Ollama: the SIZE column of `ollama ps`, which shows context length 32768 for all three
+  builds. For the GGUF build, the llama.cpp runner started with `-c 32768` and logged
+  12067 MiB for the model, 545 MiB for the context and 191 MiB for computation. For the two
+  MLX builds, the MLX runner logged `context_length=262144`, loaded a draft model (a small
+  second model for speculative decoding) and reserved a 4 GiB workspace. On the MLX builds,
+  `ollama ps` shows 8-10 GB more than the download size. How this splits between the draft
+  model, the workspace and the context was not measured. The effect of
+  `OLLAMA_CONTEXT_LENGTH` on memory was not measured.
+
+- **Thinking**: `"reasoning_effort": "none"` (Harper's default) turns off Gemma 4's thinking
+  in Ollama's OpenAI-compatible endpoint too: 10-11 output tokens and no reasoning text. With
+  the field omitted, the model thinks (170-188 output tokens), and in the test run 15 of 18
+  batches failed with an empty answer. `"think": false` did not turn off thinking on this
+  endpoint.
+- **Quality**: Ollama has no 6-bit build. The MLX 8-bit build (`gemma4:12b-mxfp8`) found 61 of
+  63 errors with no false positive (LM Studio 6-bit: 60 of 63). The GGUF 8-bit build changed
+  two correct British spellings ("colour", "organised") to American spellings.
+- **Speed**: the MLX builds in Ollama were faster than LM Studio. The GGUF build was slower.
+  The server unloaded a model after 5 minutes without requests (`OLLAMA_KEEP_ALIVE:5m0s` in
+  the server log). The first request after `ollama stop` took 4.9-11.0 s.
+- Other agents ran cargo builds during the measurements. The times vary by up to 2x between
+  runs; the cause was not measured.
+
+To use Ollama: `brew install ollama`, then `brew services start ollama` (starts the server now
+and at login) or `OLLAMA_FLASH_ATTENTION=1 OLLAMA_KV_CACHE_TYPE=q8_0 ollama serve` (only for
+this session), then `ollama pull gemma4:12b-mxfp8`. In Harper, set the endpoint to
+`http://localhost:11434/v1/chat/completions` and the model to `gemma4:12b-mxfp8`. The install
+script still sets up LM Studio.
+
+The models of this test are kept on the test Mac: `gemma4:12b-mxfp8` (13 GB), `gemma4:12b`
+(7.7 GB) and `gemma4:12b-it-q8_0` (13 GB), 33 GB in `~/.ollama/models`. To remove them, start
+the server and run `ollama rm gemma4:12b gemma4:12b-mxfp8 gemma4:12b-it-q8_0`, or delete
+`~/.ollama/models` without the server. Then `brew uninstall ollama` removes Ollama.
 
 ## How it works
 
