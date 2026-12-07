@@ -23,6 +23,7 @@ use harper_core::{
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::stderr;
+use std::time::Duration;
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -109,9 +110,17 @@ fn warm_app_search_cache(app: tauri::AppHandle) {
     });
 }
 
+/// PROTOTYPE: how long the start-up warm-up is sent again while the model server cannot be
+/// reached. At login, Harper can start before the model server listens.
+const LLM_WARM_UP_RETRY_FOR: Duration = Duration::from_secs(90);
+
+/// PROTOTYPE: the pause between two warm-up attempts.
+const LLM_WARM_UP_RETRY_INTERVAL: Duration = Duration::from_secs(3);
+
 /// PROTOTYPE: sends a short request to the model server when the LLM check is on, so that
 /// the server loads the model before the first real check. The request runs in the
-/// background on `runtime`, and a failure is only logged. Returns `None` when the check is off.
+/// background on `runtime` and is sent again while the server cannot be reached (see
+/// [`LLM_WARM_UP_RETRY_FOR`]). A failure is only logged. Returns `None` when the check is off.
 fn warm_up_llm(settings: &LlmSettings, runtime: &Handle) -> Option<tokio::task::JoinHandle<()>> {
     if !settings.check.enabled {
         return None;
@@ -119,7 +128,10 @@ fn warm_up_llm(settings: &LlmSettings, runtime: &Handle) -> Option<tokio::task::
 
     let config = settings.check.clone();
     Some(runtime.spawn(async move {
-        if let Err(error) = harper_llm::LlmChecker::default().warm_up(&config).await {
+        if let Err(error) = harper_llm::LlmChecker::default()
+            .warm_up_with_retry(&config, LLM_WARM_UP_RETRY_FOR, LLM_WARM_UP_RETRY_INTERVAL)
+            .await
+        {
             eprintln!("failed to warm up the LLM model: {error:#}");
         }
     }))
@@ -667,7 +679,8 @@ mod tests {
     async fn llm_warm_up_sends_one_request_when_the_check_is_on() {
         let (listener, settings) = silent_server(true);
 
-        // The server does not answer, so the request times out. The failure is only logged.
+        // The server does not answer, so the request times out. A timeout is not retried,
+        // and the failure is only logged.
         warm_up_llm(&settings, &Handle::current())
             .unwrap()
             .await
@@ -683,7 +696,7 @@ mod tests {
 
         assert!(warm_up_llm(&settings, &Handle::current()).is_none());
 
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(listener.accept().is_err());
     }
 }
