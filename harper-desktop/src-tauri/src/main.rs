@@ -14,6 +14,7 @@ use crate::communication::{Client, ProtocolError};
 use crate::config::{Config, Integration, LlmSettings, OnboardingState};
 use crate::debounce::{DebounceState, DebounceStatus};
 use crate::llm_worker::{EditorLlmCheck, LlmWorker, merge_llm_lints};
+use crate::typing_hold::TypingHold;
 use clap::Parser;
 use harper_core::{
     DictWordMetadata, Document, IgnoredLints,
@@ -23,7 +24,7 @@ use harper_core::{
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::io::stderr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -54,6 +55,7 @@ pub mod lint_kind_color;
 mod llm_worker;
 mod os_broker;
 pub mod rect;
+mod typing_hold;
 
 #[cfg(target_os = "macos")]
 mod mac_broker;
@@ -345,6 +347,7 @@ pub fn run_highlighter(has_parent: bool) {
     let lint_snapshot = config_snapshot.clone();
     let lint_llm_settings = llm_settings.clone();
     let lint_llm_worker = llm_worker.clone();
+    let mut typing_hold = TypingHold::default();
 
     let ignore_client = client.clone();
     let ignore_runtime = sync_runtime.clone();
@@ -413,6 +416,9 @@ pub fn run_highlighter(has_parent: bool) {
             make_document,
         );
         merge_llm_lints(&mut organized_lints, llm_lints);
+
+        // After the merge, so that an LLM lint on the word being typed is held too.
+        typing_hold.hold(text, &mut organized_lints, Instant::now());
 
         organized_lints
     };
