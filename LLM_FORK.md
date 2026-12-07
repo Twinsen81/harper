@@ -6,13 +6,23 @@ errors that rules cannot find, for example a wrong tense ("Yesterday we go to th
 and Harper shows them as normal suggestions with an "AI" label. Your text does not leave
 your Mac.
 
-It works in Harper Desktop (Slack, Messages, Mail and the other apps you turn on in Harper)
-and in `harper-ls` (editors).
+It works in Harper Desktop (Slack, Messages, Mail and the other apps you turn on in Harper,
+and Harper's own editor window) and in `harper-ls` (editors).
 
 This is not an official Harper build. The Harper maintainers are building their own small
 on-device models. Until those are ready, this fork uses a general model in LM Studio.
 
-The branch is `llm-prototype`. It is regularly rebased on Harper's `master`.
+The branch is `llm-prototype`. It is regularly rebased on Harper's `master`. The last
+rebase (December 2026) put it on Harper 3.3.0 with the new suggestion popup design.
+
+What the fork adds to Harper Desktop:
+
+- The AI check in the other apps (through the overlay popup) and in Harper's editor window.
+- Dark mode: the editor window, the Settings window and the suggestion popup follow the
+  macOS appearance (System Settings > Appearance), also when it changes while Harper runs.
+- A warm-up of the model when Harper starts (see "The model").
+- A fix for the position of the flyout card near the bottom of the screen.
+- No automatic updates (see "Update").
 
 ## Requirements
 
@@ -36,13 +46,18 @@ The script:
 3. With `--setup-model`: installs LM Studio if necessary, downloads the recommended model,
    starts LM Studio's server and loads the model.
 4. Quits Harper, replaces `/Applications/Harper.app` with this build and starts it.
-   The old app goes to a temporary folder.
+   If the old app is signed with a developer Team ID (an official release is), the script
+   first saves a copy at `~/Applications/Harper-official-backup.app`. It does this only
+   once and never changes an existing copy. The old app also goes to a temporary folder.
 5. With `--enable-llm`: turns on the AI check in Harper's settings.
 
 Then:
 
-1. Give Harper the Accessibility permission when macOS asks: System Settings > Privacy &
-   Security > Accessibility. After a new build you may need to turn the switch off and on.
+1. Give Harper the Accessibility permission again: System Settings > Privacy & Security >
+   Accessibility. You must do this after each install. This build has no developer
+   signature, so macOS treats each new build as a different app. If the switch for Harper
+   is already on, turn it off and on. Without the permission, Harper shows no highlights
+   in other apps.
 2. Open Harper's Settings > General > "AI check (prototype)" and click
    "Test the connection". You should see the corrected test sentence in about 1-5 seconds.
 
@@ -62,6 +77,14 @@ About 1 second per sentence on an M5 Max. On a base M3, expect several seconds p
 
 LM Studio settings: context length 8192. Harper turns off the model's "thinking" in each
 request, so you do not need to change it in LM Studio.
+
+Warm-up: when Harper starts with the AI check on, it sends one short request to the model
+server, so that LM Studio loads the model before your first real check. At login, Harper can
+start before LM Studio's server. While the server cannot be reached, Harper sends the
+request again every 3 seconds, for up to 90 seconds. If the warm-up fails, Harper writes
+"failed to warm up the LLM model" and the reason to its standard error output (see
+"Troubleshooting"). The AI check still works: the first check then loads the model.
+Harper does not warm up the model again after the Mac wakes from sleep (not implemented yet).
 
 ## Settings in Harper
 
@@ -89,17 +112,42 @@ scripts/install-llm-harper.sh
 This build never updates itself. An official Harper update would replace it, so the updater
 is turned off. "Check for updates" in the settings only shows how to update.
 
-## Uninstall
+## Go back to the official Harper
 
-Delete `/Applications/Harper.app` and install the official Harper from
-https://writewithharper.com. Your Harper settings and dictionary stay.
+If the install script saved the official app (step 4 of "Install"):
+
+```sh
+osascript -e 'quit app "Harper"'
+pkill -f "Harper.app/Contents/MacOS/harper-desktop"
+rm -rf /Applications/Harper.app
+ditto ~/Applications/Harper-official-backup.app /Applications/Harper.app
+open /Applications/Harper.app
+```
+
+`ditto` keeps the maintainers' signature. Then give Harper the Accessibility permission
+again (turn the switch off and on). The official app updates itself to the newest official
+release. When you no longer need the copy, delete `~/Applications/Harper-official-backup.app`.
+
+Without the copy: delete `/Applications/Harper.app` and install the official Harper from
+https://writewithharper.com.
+
+Your Harper settings and dictionary stay in both cases
+(`~/Library/Application Support/harper-desktop/`). The official app ignores the fork's AI
+check settings. The login item (`~/Library/LaunchAgents/Harper.plist`) starts
+`/Applications/Harper.app`, so it starts the restored app without a change.
 
 ## Troubleshooting
 
 - **No AI suggestions at all.** Check that LM Studio's server runs (`lms server status`) and
   that "Test the connection" works. Check that the app is turned on in Harper's integrations.
 - **The first check after a pause takes very long.** The model was moved out of memory.
-  Close memory-heavy apps, or use the smaller model.
+  Close memory-heavy apps, or use the smaller model. After the Mac wakes from sleep,
+  Harper does not warm up the model, so the first check can be slow.
+- **The model is not loaded after Harper starts.** Look for "failed to warm up the LLM
+  model" in Harper's output: quit Harper, run
+  `/Applications/Harper.app/Contents/MacOS/harper-desktop` in Terminal, and read the lines
+  that it prints. The usual reasons: LM Studio's server did not start within 90 seconds,
+  or the model name in Harper's settings is wrong.
 - **Highlights do not appear in any app.** The Accessibility permission is missing, or it
   belongs to an older build. Turn Harper's switch off and on in System Settings.
 - **The build fails.** Run `scripts/install-llm-harper.sh --build-only` and read the first error.
@@ -146,12 +194,15 @@ USER). Do not change other settings on the user's Mac.
 
    The output must show fixes "went" and "fixed".
 5. USER: give Harper the Accessibility permission (System Settings > Privacy & Security >
-   Accessibility), then type "Yesterday we go to the office" in an app that Harper checks,
-   for example Notes or Slack, and wait about 2 seconds. "go" must get a suggestion with the
+   Accessibility; if the switch is already on, turn it off and on), then type
+   "Yesterday we go to the office" in an app that Harper checks, for example Notes or Slack,
+   and wait about 2 seconds. "go" must get a suggestion with the
    label "AI".
 6. Tell the user:
    - how to update (the "Update" section);
    - that this build does not update itself;
+   - that they must give Harper the Accessibility permission again after each install;
+   - how to go back to the official app (the "Go back to the official Harper" section);
    - that LM Studio must run, with its server started, for the AI check. LM Studio has
      options to start at login and to start its server automatically; show the user where
      they are in the installed LM Studio version.
