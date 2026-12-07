@@ -271,6 +271,52 @@ The models of this test are kept on the test Mac: `gemma4:12b-mxfp8` (13 GB), `g
 the server and run `ollama rm gemma4:12b gemma4:12b-mxfp8 gemma4:12b-it-q8_0`, or delete
 `~/.ollama/models` without the server. Then `brew uninstall ollama` removes Ollama.
 
+### LanguageTool
+
+Tested in December 2026 with LanguageTool 6.8 (`brew install languagetool`, which also
+installs OpenJDK 17) on the same Mac, as a separate local server:
+`languagetool-server --config /opt/homebrew/etc/languagetool/server.properties --port 8081`.
+The config file is empty, so the server ran without the n-gram data and without fastText.
+Run the test with `cargo run --release -p harper-llm --example eval -- --languagetool`. It sends
+each item as plain text to `http://localhost:8081/v2/check` with `language=en-US` (one request
+per item) and applies the first replacement of each match. Nothing from LanguageTool is in
+the repository.
+
+| Checker | Correct fixes | Wrong fixes | False positives | Precision | Recall | Harper or checker | Time |
+|---|---|---|---|---|---|---|---|
+| LanguageTool 6.8, en-US | 30 of 63 | 4 | 4 of 71 | 78.9% | 47.6% | 54.0% | 6.1-8.4 ms median per item |
+| LM Studio, `google/gemma-4-12b` (from the Ollama test) | 60 of 63 | 0 | 0 of 71 | 100% | 95.2% | 96.8% | 3.7-4.1 s median per batch of 8 |
+
+- **Quality**: LanguageTool found 30 of the 63 errors. Harper flags 22; Harper or LanguageTool
+  together flag 34 (54.0%), so LanguageTool adds 12 errors to Harper's rules. Gemma 4 12B
+  together with Harper flags 61 (96.8%). The four runs gave the same result for every item.
+- **False positives**: "colour" and "organised, centre" (British spellings, with `en-US`),
+  "we was right" inside a quotation, and "backoff" changed to "back off".
+- **Wrong fixes**: two come from Markdown, because the test sends the Markdown items as plain
+  text (`pnpm` in inline code became `ppm`, and a `$...$` formula was changed). The other two
+  are "They was" changed to "They are" (the sentence needs "were") and "we studying" changed
+  to "we're studying" with "cafe" changed to "café".
+- **By error type** (the `type` field of the fixtures): agreement 5 of 14 fixed, tense 1 of 7,
+  missing word 1 of 5, comma splice and run-on 0 of 4, wrong word 6 of 10 (missed:
+  their/they're, weather/whether, principle/principal, compliment/complement), verb form 4 of 5,
+  Markdown 3 of 7. All 9 errors of the types repeated word, pronoun, preposition, comparative
+  and article were fixed.
+- **Speed**: 140 requests took 0.9-3.0 s in total. The first request after a server start took
+  1.7 s (measured once, in the first `-Xmx512m` run). The first request of a run on a server
+  that had already answered took 11-23 ms.
+- **Memory**: the resident memory (RSS, `ps -o rss= -p <pid>`) of the Java process. With the
+  default heap limit (no `-Xmx`; Java set the limit to 1/4 of the RAM, 12 GiB on this Mac):
+  896 MiB after two test runs. With `JDK_JAVA_OPTIONS=-Xmx512m`: 433 MiB after the start and
+  717 MiB after two test runs, with the same results. Smaller limits were not tested.
+- **N-gram data**: not tested. The base result is far below the LLM, so the 8 GB download was
+  not used. The n-gram data targets confusions such as their/they're; its effect on this test
+  was not measured.
+
+LanguageTool is fast and small, but on this test it finds about half of the errors that
+Gemma 4 12B finds and it changes correct sentences. It is not integrated into Harper. To remove
+it: `brew uninstall languagetool`, then `brew autoremove` removes OpenJDK 17 if nothing else
+needs it.
+
 ## How it works
 
 See `harper-llm/README.md`. In short: sentences go to the model in batches. The model returns
