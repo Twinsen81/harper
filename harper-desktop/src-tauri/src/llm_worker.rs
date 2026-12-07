@@ -29,6 +29,10 @@ const MIN_SENTENCE_CHARS: usize = 15;
 const RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// When more texts than this are kept, the old ones are removed.
+///
+/// Limit: the editor window sends each visible paragraph as its own text. With more than
+/// this number of visible non-empty paragraphs, the texts are removed on each lint run, so
+/// no text becomes idle and no LLM check starts.
 const MAX_TEXTS: usize = 64;
 
 pub struct LlmWorker {
@@ -212,16 +216,18 @@ pub fn merge_llm_lints(organized_lints: &mut BTreeMap<String, Vec<Lint>>, llm_li
 /// It works like the highlighter: the call never waits for the LLM. The editor lints each
 /// text again every second, so the results of a background check show on a later call.
 pub struct EditorLlmCheck {
-    worker: LlmWorker,
-    /// The ignored lints of the last call. The worker keeps a lookup result until they change.
-    last_ignored: String,
+    /// Created at the first call with the check on, so that no runtime runs while it is off.
+    worker: Option<LlmWorker>,
+    /// The sorted hashes of the ignored lints of the last call. The worker keeps a lookup
+    /// result until they change.
+    last_ignored: Vec<u64>,
 }
 
 impl EditorLlmCheck {
     pub fn new() -> Self {
         Self {
-            worker: LlmWorker::new(),
-            last_ignored: String::new(),
+            worker: None,
+            last_ignored: Vec::new(),
         }
     }
 
@@ -238,26 +244,21 @@ impl EditorLlmCheck {
             return Vec::new();
         }
 
-        // An unchanged `IgnoredLints` always serializes to the same string.
-        let fingerprint = format!(
-            "{}{}",
-            serde_json::to_string(&config.ignored_lints).unwrap_or_default(),
-            serde_json::to_string(&editor_ignored).unwrap_or_default()
-        );
-        if fingerprint != self.last_ignored {
-            self.worker.invalidate();
-            self.last_ignored = fingerprint;
-        }
+        let worker = self.worker.get_or_insert_with(LlmWorker::new);
 
         let mut ignored = config.ignored_lints.clone();
         ignored.append(editor_ignored);
 
+        let fingerprint = sorted_hashes(&ignored);
+        if fingerprint != self.last_ignored {
+            worker.invalidate();
+            self.last_ignored = fingerprint;
+        }
+
         // Same document as the highlighter, so that the context hashes of ignored lints match.
-        let lints = self
-            .worker
-            .lints(&config.llm, config.dialect, text, &ignored, || {
-                Document::new_markdown_default(text, &config.create_dictionary())
-            });
+        let lints = worker.lints(&config.llm, config.dialect, text, &ignored, || {
+            Document::new_markdown_default(text, &config.create_dictionary())
+        });
 
         let source: Vec<char> = text.chars().collect();
         lints
@@ -265,6 +266,21 @@ impl EditorLlmCheck {
             .map(|lint| EditorLint::new(lint, &source))
             .collect()
     }
+}
+
+/// The context hashes of `ignored`, sorted. The serialized order of an `IgnoredLints` is not
+/// stable: each new instance (for example, each deserialized one) has a random hash seed.
+fn sorted_hashes(ignored: &IgnoredLints) -> Vec<u64> {
+    let mut hashes: Vec<u64> = serde_json::to_value(ignored)
+        .ok()
+        .and_then(|value| {
+            value["context_hashes"]
+                .as_array()
+                .map(|hashes| hashes.iter().filter_map(|hash| hash.as_u64()).collect())
+        })
+        .unwrap_or_default();
+    hashes.sort_unstable();
+    hashes
 }
 
 /// An LLM lint in the JSON format of a harper.js `Lint` (`Lint.from_json` in harper-wasm).
@@ -563,6 +579,31 @@ mod tests {
     }
 
     #[test]
+    fn editor_check_keeps_the_lookup_with_several_ignored_lints() {
+        let mut ignored = IgnoredLints::new();
+        // Large values like real context hashes, so that the hash set order is not trivial.
+        for index in 1..=8_u64 {
+            ignored.ignore_hash(index.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        }
+        // The command gets this JSON from harper.js and deserializes it on each call.
+        let json = serde_json::to_string(&ignored).unwrap();
+        // Nothing listens on port 9 (discard), and the text never becomes idle.
+        let mut config = editor_config(true, "http://127.0.0.1:9/v1/chat/completions".into());
+        config.llm.idle_ms = 60_000;
+        let mut check = EditorLlmCheck::new();
+        let text = "Yesterday we go to the office.";
+
+        for _ in 0..10 {
+            check.lints(&config, text, serde_json::from_str(&json).unwrap());
+        }
+        assert_eq!(check.worker.as_ref().unwrap().ignored_epoch, 1);
+
+        ignored.ignore_hash(9);
+        check.lints(&config, text, ignored);
+        assert_eq!(check.worker.as_ref().unwrap().ignored_epoch, 2);
+    }
+
+    #[test]
     fn editor_check_sends_nothing_when_the_check_is_off() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -586,6 +627,8 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(200));
         assert!(listener.accept().is_err());
+        // No runtime was started.
+        assert!(check.worker.is_none());
     }
 
     #[test]
