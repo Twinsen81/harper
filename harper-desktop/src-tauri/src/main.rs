@@ -18,8 +18,8 @@ use crate::typing_hold::TypingHold;
 use clap::Parser;
 use harper_core::{
     DictWordMetadata, Document, IgnoredLints,
-    linting::{Lint, LintGroup},
-    spell::MergedDictionary,
+    linting::{FlatConfig, Lint, LintGroup},
+    spell::{MergedDictionary, MutableDictionary},
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -407,9 +407,12 @@ pub fn run_highlighter(has_parent: bool) {
             &lint_ignored_lints.borrow(),
             make_document,
         );
-        let llm_lints =
-            drop_user_dictionary_words(llm_lints, text, &lint_snapshot.borrow().mutable_dictionary);
-        merge_llm_lints(&mut organized_lints, llm_lints);
+        add_llm_lints(
+            &mut organized_lints,
+            llm_lints,
+            text,
+            &lint_snapshot.borrow().mutable_dictionary,
+        );
 
         // After the merge, so that an LLM lint on the word being typed is held too.
         typing_hold.hold(text, &mut organized_lints, Instant::now());
@@ -418,13 +421,13 @@ pub fn run_highlighter(has_parent: bool) {
     };
 
     let ignore_lint = move |lint: &Lint, document: &Document| {
-        {
-            ignore_ignored_lints
-                .borrow_mut()
-                .ignore_lint(lint, document);
-        }
+        ignore_lint_locally(
+            lint,
+            document,
+            &mut ignore_ignored_lints.borrow_mut(),
+            &mut ignore_debounce_state.borrow_mut(),
+        );
         ignore_llm_worker.borrow_mut().invalidate();
-        ignore_debounce_state.borrow_mut().invalidate();
 
         let snapshot = ignore_ignored_lints.borrow().clone();
         if let Err(error) = ignore_runtime.block_on(
@@ -477,10 +480,11 @@ pub fn run_highlighter(has_parent: bool) {
                 .expect("IPC client lock poisoned")
                 .disable_rule(rule_name),
         ) {
-            Ok(config) => {
-                disable_linter.borrow_mut().config.merge_from(config);
-                disable_debounce_state.borrow_mut().invalidate();
-            }
+            Ok(config) => apply_lint_config(
+                config,
+                &mut disable_linter.borrow_mut(),
+                &mut disable_debounce_state.borrow_mut(),
+            ),
             Err(error) => eprintln!("failed to disable rule {rule_name}: {error}"),
         }
     };
@@ -591,6 +595,40 @@ fn add_word_to_dictionary(
     *linter = config.create_linter();
     *dictionary = config.create_dictionary();
     debounce_state.invalidate();
+}
+
+/// Ignores `lint` in the highlighter. The debounce cache is invalidated, so the underline goes
+/// away without an edit.
+fn ignore_lint_locally(
+    lint: &Lint,
+    document: &Document,
+    ignored_lints: &mut IgnoredLints,
+    debounce_state: &mut DebounceState,
+) {
+    ignored_lints.ignore_lint(lint, document);
+    debounce_state.invalidate();
+}
+
+/// Applies the lint config that the parent app returned after a rule was turned off. The
+/// debounce cache is invalidated, so the lints of the rule go away without an edit.
+fn apply_lint_config(
+    config: FlatConfig,
+    linter: &mut LintGroup,
+    debounce_state: &mut DebounceState,
+) {
+    linter.config.merge_from(config);
+    debounce_state.invalidate();
+}
+
+/// Adds the LLM lints to Harper's lints, without the LLM lints on user dictionary words.
+fn add_llm_lints(
+    organized_lints: &mut BTreeMap<String, Vec<Lint>>,
+    llm_lints: Vec<Lint>,
+    text: &str,
+    user_dictionary: &MutableDictionary,
+) {
+    let llm_lints = drop_user_dictionary_words(llm_lints, text, user_dictionary);
+    merge_llm_lints(organized_lints, llm_lints);
 }
 
 /// Highlighter-local app policy snapshot, replaced on each config poll.
@@ -778,28 +816,51 @@ mod tests {
         }
     }
 
-    /// Returns the text of each lint.
+    /// Returns the text of each lint, sorted.
     fn linted_words(text: &str, lints: &BTreeMap<String, Vec<Lint>>) -> Vec<String> {
         let chars: Vec<char> = text.chars().collect();
-        lints
+        let mut words: Vec<String> = lints
             .values()
             .flatten()
             .map(|lint| lint.span.get_content_string(&chars))
-            .collect()
+            .collect();
+        words.sort();
+        words
+    }
+
+    /// Returns the name of the rule and the lint of the first lint on `word`.
+    fn lint_on(text: &str, lints: &BTreeMap<String, Vec<Lint>>, word: &str) -> (String, Lint) {
+        let chars: Vec<char> = text.chars().collect();
+        lints
+            .iter()
+            .flat_map(|(rule_name, lints)| lints.iter().map(move |lint| (rule_name, lint)))
+            .find(|(_, lint)| lint.span.get_content_string(&chars) == word)
+            .map(|(rule_name, lint)| (rule_name.clone(), lint.clone()))
+            .unwrap()
+    }
+
+    /// Two errors of two rules: a spelling error and a wrong article.
+    const TEXT: &str = "I met Zorblax and Zorblax at a apple stand.";
+
+    /// The lints of [`TEXT`] that are not on "Zorblax".
+    fn other_words() -> Vec<String> {
+        let mut state = LintState::new();
+        let lints = state.poll_until_linted(TEXT);
+        let mut words = linted_words(TEXT, &lints);
+        words.retain(|word| word != "Zorblax");
+        assert!(!words.is_empty());
+        words
     }
 
     #[test]
     fn added_dictionary_word_is_linted_again_without_an_edit() {
-        let text = "I met Zorblax and Zorblax today.";
         let mut state = LintState::new();
 
-        let lints = state.poll_until_linted(text);
-        assert_eq!(linted_words(text, &lints), ["Zorblax", "Zorblax"]);
+        let lints = state.poll_until_linted(TEXT);
+        let words = linted_words(TEXT, &lints);
+        assert_eq!(words.iter().filter(|word| *word == "Zorblax").count(), 2);
         // The unchanged text keeps the cached lints.
-        assert_eq!(
-            linted_words(text, &state.poll(text)),
-            ["Zorblax", "Zorblax"]
-        );
+        assert_eq!(linted_words(TEXT, &state.poll(TEXT)), words);
 
         add_word_to_dictionary(
             "Zorblax",
@@ -809,39 +870,66 @@ mod tests {
             &mut state.debounce_state,
         );
 
-        assert!(linted_words(text, &state.poll(text)).is_empty());
+        assert_eq!(linted_words(TEXT, &state.poll(TEXT)), other_words());
     }
 
     #[test]
     fn ignored_lint_goes_away_without_an_edit() {
-        let text = "I met Zorblax today.";
+        let text = "I met Zorblax at a apple stand.";
         let mut state = LintState::new();
 
         let lints = state.poll_until_linted(text);
-        let lint = lints.values().flatten().next().unwrap().clone();
+        let (_, lint) = lint_on(text, &lints, "Zorblax");
+        let others: Vec<_> = linted_words(text, &lints)
+            .into_iter()
+            .filter(|word| word != "Zorblax")
+            .collect();
+        assert!(!others.is_empty());
 
-        state
-            .ignored_lints
-            .ignore_lint(&lint, &state.document(text));
-        state.debounce_state.invalidate();
+        let document = state.document(text);
+        ignore_lint_locally(
+            &lint,
+            &document,
+            &mut state.ignored_lints,
+            &mut state.debounce_state,
+        );
 
-        assert!(linted_words(text, &state.poll(text)).is_empty());
+        assert_eq!(linted_words(text, &state.poll(text)), others);
     }
 
     #[test]
     fn disabled_rule_goes_away_without_an_edit() {
-        let text = "I met Zorblax today.";
         let mut state = LintState::new();
 
-        let lints = state.poll_until_linted(text);
-        // The result also has an empty list for each rule without a lint.
-        let (rule_name, _) = lints.iter().find(|(_, lints)| !lints.is_empty()).unwrap();
-        let rule_name = rule_name.clone();
+        let lints = state.poll_until_linted(TEXT);
+        let (rule_name, _) = lint_on(TEXT, &lints, "Zorblax");
 
-        state.linter.config.set_rule_enabled(&rule_name, false);
-        state.debounce_state.invalidate();
+        let mut config = FlatConfig::default();
+        config.set_rule_enabled(&rule_name, false);
+        apply_lint_config(config, &mut state.linter, &mut state.debounce_state);
 
-        assert!(linted_words(text, &state.poll(text)).is_empty());
+        assert_eq!(linted_words(TEXT, &state.poll(TEXT)), other_words());
+    }
+
+    #[test]
+    fn llm_lints_on_user_dictionary_words_are_not_added() {
+        let text = "I met Zorblax at the stand.";
+        let llm_lint = |start, end| Lint {
+            span: harper_core::Span::new(start, end),
+            ..Lint::default()
+        };
+        let mut user_dictionary = MutableDictionary::new();
+        user_dictionary.append_word_str("Zorblax", DictWordMetadata::default());
+
+        let mut organized_lints = BTreeMap::new();
+        add_llm_lints(
+            &mut organized_lints,
+            vec![llm_lint(6, 13), llm_lint(17, 20)],
+            text,
+            &user_dictionary,
+        );
+
+        assert_eq!(linted_words(text, &organized_lints), ["the"]);
     }
 
     #[tokio::test]
