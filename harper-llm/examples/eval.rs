@@ -89,10 +89,22 @@ fn parse_args() -> Result<Args> {
     let mut verbose = false;
     let mut languagetool = false;
     let mut endpoint = None;
-    let mut language = "en-US".to_owned();
+    let mut language = None;
+    // The LLM options given, to reject them in the LanguageTool mode.
+    let mut llm_options = Vec::new();
     let mut args = std::env::args().skip(1);
 
     while let Some(arg) = args.next() {
+        if matches!(
+            arg.as_str(),
+            "--model"
+                | "--batch"
+                | "--reasoning-effort"
+                | "--complete-only"
+                | "--structured-output"
+        ) {
+            llm_options.push(arg.clone());
+        }
         let mut value = || args.next().with_context(|| format!("{arg} needs a value"));
         match arg.as_str() {
             "--model" => config.model = value()?,
@@ -103,17 +115,26 @@ fn parse_args() -> Result<Args> {
             "--verbose" => verbose = true,
             "--structured-output" => config.structured_output = true,
             "--languagetool" => languagetool = true,
-            "--language" => language = value()?,
+            "--language" => language = Some(value()?),
             other => bail!("Unknown argument: {other}"),
         }
     }
 
     let checker = if languagetool {
+        if !llm_options.is_empty() {
+            bail!(
+                "{} only apply to the LLM, not to --languagetool",
+                llm_options.join(", ")
+            );
+        }
         Checker::LanguageTool {
             endpoint: endpoint.unwrap_or_else(|| LANGUAGETOOL_ENDPOINT.to_owned()),
-            language,
+            language: language.unwrap_or_else(|| "en-US".to_owned()),
         }
     } else {
+        if language.is_some() {
+            bail!("--language only applies to --languagetool");
+        }
         if let Some(endpoint) = endpoint {
             config.endpoint = endpoint;
         }
