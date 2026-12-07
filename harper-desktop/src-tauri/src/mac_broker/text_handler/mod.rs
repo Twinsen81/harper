@@ -1,6 +1,8 @@
 mod default;
 mod discord;
+mod edit;
 mod router;
+mod selection;
 
 use accessibility::ui_element::AXUIElement;
 use default::DefaultTextHandler;
