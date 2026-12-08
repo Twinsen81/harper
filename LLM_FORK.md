@@ -162,12 +162,15 @@ The events (the `event` field of each line):
   with the wait for an earlier request.
 
 How the manual edits are found: when the text of the same text field changes and the edit
-touches an underlined text, Harper waits until the text has not changed for 3 seconds. Then it
-compares the new text with the suggestions. A suggestion that leaves the screen because you
-moved to another app or field is not `gone`. A suggestion that disappears without an edit of
-its text (for example after an edit of another word) gives no event. When the whole text of a
-field changes to an unrelated text (for example another Slack channel), Harper forgets its
-suggestions without events.
+touches an underlined text, Harper waits until the text has not changed for 3 seconds while the
+field is on screen. Then it compares the new text with the suggestions. When the field becomes
+empty first, Harper compares at once. A suggestion that leaves the screen because you moved
+to another app or field is not `gone`, and the 3 seconds start again when you come back. A
+suggestion that disappears without an edit of its text (for example after an edit of another
+word, or after a new AI check) gives no event. Harper forgets it after 6 seconds, or at once
+when the same rule shows another suggestion at its place, so a later edit of its text gives no
+event. When the whole text of a field changes to an unrelated text (for example another Slack
+channel), Harper forgets its suggestions without events.
 
 Summary script (Python 3 standard library only):
 

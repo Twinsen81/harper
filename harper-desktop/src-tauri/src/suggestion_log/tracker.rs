@@ -7,13 +7,17 @@
 //! - The tracker keeps the last text of each field and the suggestions in it. When the text of
 //!   the same field changes, the suggestions move with the text. A suggestion leaves the screen
 //!   when the focus moves to another field, but that is not a change of its field.
-//! - An edit that touches the underlined text makes the suggestion pending. When the text of
-//!   its field has not changed for [`SETTLE_TIME`], the tracker compares the new text with the
-//!   suggestions: `applied_manually`, `fixed_differently` or `gone`. The original text gives no
-//!   event.
+//! - An edit that touches the underlined text makes the suggestion pending. When the field is
+//!   polled and its text has not changed for [`SETTLE_TIME`], the tracker compares the new text
+//!   with the suggestions: `applied_manually`, `fixed_differently` or `gone`. The original text
+//!   gives no event. The settle time starts again when the field comes back after
+//!   [`AWAY_TIME`] without polls, so that the user can finish an edit after a switch to
+//!   another app.
 //! - Popup actions and "Fix all" ([`UserAction`]) end the tracking of their suggestions.
-//! - Suggestions that disappear without an edit (for example after an edit of another word)
-//!   give no event.
+//! - Suggestions that disappear without an edit (for example after an edit of another word, or
+//!   after a new LLM check) give no event. The tracker forgets such a suggestion when the polls
+//!   of its field do not contain it for [`MISSING_TIME`], or at once when the same rule shows
+//!   another suggestion at its place. A later edit of its text then gives no event.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -32,6 +36,16 @@ use crate::typing_hold::TextEdit;
 
 /// A pending suggestion is compared when the text of its field has not changed for this time.
 pub const SETTLE_TIME: Duration = Duration::from_secs(3);
+
+/// An untouched suggestion that the polls of its field do not contain for this time is
+/// forgotten. It is longer than the typing hold and the settle time, so that a suggestion that
+/// is hidden for a short time (while the user types next to it, or while the LLM checks the
+/// sentence again) stays tracked.
+pub const MISSING_TIME: Duration = Duration::from_secs(6);
+
+/// A field that has no poll for this time was not on screen. When it comes back, its settle
+/// time and the missing time of its suggestions start again.
+pub const AWAY_TIME: Duration = Duration::from_secs(1);
 
 /// The number of text fields that the tracker remembers. The oldest is forgotten first.
 const MAX_FIELDS: usize = 32;
@@ -107,23 +121,25 @@ pub struct Tracker {
 
 impl Tracker {
     /// Takes one poll of a text field and returns the new events: `shown` for new
-    /// suggestions, and the results of the pending suggestions of all fields that settled.
+    /// suggestions, and the results of the pending suggestions of this field when its text
+    /// settled.
     pub fn observe(&mut self, observation: Observation, now: Instant) -> Vec<Event> {
-        let field = field_by_id(
+        let (field, mut events) = field_by_id(
             &mut self.fields,
             observation.field,
             observation.app,
             observation.text,
             now,
         );
-        let mut events = if field.text != observation.text {
-            field.follow_text(observation.text, now)
-        } else {
-            Vec::new()
-        };
+        if field.text != observation.text {
+            events.extend(field.follow_text(observation.text, now));
+        }
 
-        events.extend(field.add_lints(&observation, &mut self.shown));
-        events.extend(self.resolve_settled(now));
+        events.extend(field.add_lints(&observation, &mut self.shown, now));
+        field.forget_missing(now);
+        if now.duration_since(field.changed_at) >= SETTLE_TIME {
+            events.extend(field.resolve());
+        }
         events
     }
 
@@ -289,16 +305,6 @@ impl Tracker {
             FixAllResult::Busy => vec![summary(FixAllOutcome::Busy, &[], None)],
         }
     }
-
-    /// Resolves the pending items of each field whose text has not changed for
-    /// [`SETTLE_TIME`].
-    fn resolve_settled(&mut self, now: Instant) -> Vec<Event> {
-        self.fields
-            .iter_mut()
-            .filter(|field| now.duration_since(field.changed_at) >= SETTLE_TIME)
-            .flat_map(Field::resolve)
-            .collect()
-    }
 }
 
 /// The lints and the hidden lints of one poll.
@@ -310,7 +316,11 @@ struct Field {
     app: String,
     /// The last text of the field.
     text: String,
+    /// The start of the settle time: the last change of the text, or the poll when the field
+    /// came back.
     changed_at: Instant,
+    /// The last poll of the field.
+    seen_at: Instant,
     /// The lints and hidden lints of the last poll. A poll with the same text and lints does
     /// not compare the lints with the items again.
     last_lints: Option<PolledLints>,
@@ -318,22 +328,47 @@ struct Field {
 }
 
 impl Field {
+    fn new(id: u64, app: &str, text: &str, now: Instant) -> Self {
+        Self {
+            id,
+            app: app.to_owned(),
+            text: text.to_owned(),
+            changed_at: now,
+            seen_at: now,
+            last_lints: None,
+            items: Vec::new(),
+        }
+    }
+
+    /// Starts the settle time and the missing times again when the field comes back after
+    /// [`AWAY_TIME`] without polls.
+    fn poll(&mut self, now: Instant) {
+        if now.duration_since(self.seen_at) >= AWAY_TIME {
+            self.changed_at = now;
+            self.last_lints = None;
+            for item in &mut self.items {
+                item.missing_since = None;
+            }
+        }
+        self.seen_at = now;
+    }
+
     /// Moves the items to the new text of the field.
     ///
-    /// An empty field (for example after a chat message was sent) ends all items at once with
-    /// `gone`: the user can type the next text before the settle time. A new text that has
-    /// (almost) nothing in common with the old one is new content, for example another chat
-    /// channel in the same message field: its items are forgotten without events.
+    /// An empty field (for example after a chat message was sent) ends all items at once: the
+    /// pending items are compared with the last text, and the others are `gone`. The user can
+    /// type the next text before the settle time. A new text that has (almost) nothing in
+    /// common with the old one is new content, for example another chat channel in the same
+    /// message field: its items are forgotten without events.
     fn follow_text(&mut self, text: &str, now: Instant) -> Vec<Event> {
         let edit = TextEdit::between(&self.text, text);
         let events = if text.trim().is_empty() {
-            self.items
-                .drain(..)
-                .map(|item| Event::Gone {
-                    suggestion: item.info,
-                    reason: GoneReason::Cleared,
-                })
-                .collect()
+            let mut events = self.resolve();
+            events.extend(self.items.drain(..).map(|item| Event::Gone {
+                suggestion: item.info,
+                reason: GoneReason::Cleared,
+            }));
+            events
         } else if is_new_content(&self.text, text, &edit) {
             self.items.clear();
             Vec::new()
@@ -362,9 +397,15 @@ impl Field {
         self.last_lints = None;
     }
 
-    /// Adds an item for each lint that has none, and returns a `shown` event for each new
-    /// suggestion.
-    fn add_lints(&mut self, observation: &Observation, shown: &mut ShownKeys) -> Vec<Event> {
+    /// Marks the untouched items that the poll does not contain as missing, adds an item for
+    /// each lint that has none, and returns a `shown` event for each new suggestion. A new lint
+    /// of the same rule on a missing item replaces that item without an event.
+    fn add_lints(
+        &mut self,
+        observation: &Observation,
+        shown: &mut ShownKeys,
+        now: Instant,
+    ) -> Vec<Event> {
         let unchanged = self.last_lints.as_ref().is_some_and(|(lints, hidden)| {
             lints == observation.lints && hidden.as_slice() == observation.hidden
         });
@@ -382,10 +423,38 @@ impl Field {
             .hidden
             .iter()
             .map(|lint| (LLM_ORIGIN_TAG, lint, true));
+        let polled: Vec<(&str, &Lint, bool)> = visible
+            .chain(hidden)
+            .filter(|(_, lint, _)| lint.span.end <= chars.len())
+            .collect();
+
+        for item in self.items.iter_mut().filter(|item| !item.touched) {
+            match polled.iter().find(|(rule, lint, _)| item.is_at(rule, lint)) {
+                Some((_, _, is_hidden)) => {
+                    item.missing_since = None;
+                    item.info.hidden = *is_hidden;
+                }
+                None => {
+                    item.missing_since.get_or_insert(now);
+                }
+            }
+        }
+
+        let new: Vec<(&str, &Lint, bool)> = polled
+            .into_iter()
+            .filter(|(rule, lint, _)| !self.items.iter().any(|item| item.is_at(rule, lint)))
+            .collect();
+        self.items.retain(|item| {
+            item.missing_since.is_none()
+                || !new.iter().any(|(rule, lint, _)| {
+                    item.info.rule == *rule
+                        && (overlaps(item.region, lint.span) || item.region == lint.span)
+                })
+        });
 
         let mut events = Vec::new();
-        for (rule, lint, is_hidden) in visible.chain(hidden) {
-            if lint.span.end > chars.len() || self.items.iter().any(|item| item.is_at(rule, lint)) {
+        for (rule, lint, is_hidden) in new {
+            if self.items.iter().any(|item| item.is_at(rule, lint)) {
                 continue;
             }
 
@@ -403,6 +472,14 @@ impl Field {
             }
         }
         events
+    }
+
+    /// Forgets the untouched items that the polls did not contain for [`MISSING_TIME`].
+    fn forget_missing(&mut self, now: Instant) {
+        self.items.retain(|item| {
+            item.missing_since
+                .is_none_or(|since| now.duration_since(since) < MISSING_TIME)
+        });
     }
 
     /// Removes the items that one of `parts` applies, and returns an `applied` event for each.
@@ -436,6 +513,7 @@ impl Field {
 
         let chars: Vec<char> = self.text.chars().collect();
         let mut events = Vec::new();
+        let mut reset = false;
         self.items.retain_mut(|item| {
             if !item.touched {
                 return true;
@@ -443,6 +521,7 @@ impl Field {
             match item.resolve(&chars) {
                 Resolution::Unchanged => {
                     item.reset();
+                    reset = true;
                     true
                 }
                 Resolution::Drop => false,
@@ -452,6 +531,10 @@ impl Field {
                 }
             }
         });
+        if reset {
+            // The next poll compares the lints with the reset items.
+            self.last_lints = None;
+        }
         events
     }
 }
@@ -475,6 +558,8 @@ struct Item {
     touched: bool,
     /// An edit that touched the underlined text also changed text outside the sentence.
     left_sentence: bool,
+    /// The first poll that did not contain this untouched item, since it was last contained.
+    missing_since: Option<Instant>,
 }
 
 /// The result of the comparison of a pending item.
@@ -503,6 +588,7 @@ impl Item {
             sentence,
             touched: false,
             left_sentence: false,
+            missing_since: None,
         }
     }
 
@@ -535,6 +621,7 @@ impl Item {
                 );
                 self.region = grown(self.region, edit);
                 self.touched = true;
+                self.missing_since = None;
             }
         }
 
@@ -681,30 +768,30 @@ impl ShownKeys {
 }
 
 /// The field with the id `id` in `fields`, created when it is new. It becomes the most recent
-/// field.
+/// field. When a new field makes the list too long, the oldest field is forgotten: the events
+/// are the results of its pending items, compared with its last text.
 fn field_by_id<'a>(
     fields: &'a mut Vec<Field>,
     id: u64,
     app: &str,
     text: &str,
     now: Instant,
-) -> &'a mut Field {
+) -> (&'a mut Field, Vec<Event>) {
     let field = match fields.iter().position(|field| field.id == id) {
-        Some(index) => fields.remove(index),
-        None => Field {
-            id,
-            app: app.to_owned(),
-            text: text.to_owned(),
-            changed_at: now,
-            last_lints: None,
-            items: Vec::new(),
-        },
+        Some(index) => {
+            let mut field = fields.remove(index);
+            field.poll(now);
+            field
+        }
+        None => Field::new(id, app, text, now),
     };
     fields.push(field);
-    if fields.len() > MAX_FIELDS {
-        fields.remove(0);
-    }
-    fields.last_mut().unwrap()
+    let events = if fields.len() > MAX_FIELDS {
+        fields.remove(0).resolve()
+    } else {
+        Vec::new()
+    };
+    (fields.last_mut().unwrap(), events)
 }
 
 /// `span` after `edit`, grown to contain the changed chars.
@@ -802,13 +889,27 @@ mod tests {
                 .collect()
         }
 
-        /// Waits for the settle time, with one poll of `field` in the middle and at the end.
-        fn settle(&mut self, field: u64, text: &str) -> Vec<Event> {
-            self.now += SETTLE_TIME / 2;
-            let mut events = self.poll(field, text, &[]);
-            self.now += SETTLE_TIME / 2;
-            events.extend(self.poll(field, text, &[]));
+        /// Polls `field` with `text` and `lints` every 100 ms, until `time` has passed.
+        fn wait(
+            &mut self,
+            field: u64,
+            text: &str,
+            lints: &[(&str, Lint)],
+            time: Duration,
+        ) -> Vec<Event> {
+            // With the 16 ms of each poll, one poll every 100 ms.
+            let end = self.now + time;
+            let mut events = Vec::new();
+            while self.now < end {
+                self.now += Duration::from_millis(84);
+                events.extend(self.poll(field, text, lints));
+            }
             events
+        }
+
+        /// Polls `field` without lints for the settle time.
+        fn settle(&mut self, field: u64, text: &str) -> Vec<Event> {
+            self.wait(field, text, &[], SETTLE_TIME)
         }
 
         fn action(&mut self, action: UserAction) -> Vec<Event> {
@@ -960,10 +1061,14 @@ mod tests {
         assert!(events.is_empty());
 
         // Nothing before the settle time.
-        session.now += SETTLE_TIME - Duration::from_millis(100);
         assert!(
             session
-                .poll(1, "I saw the cat. We go home now.", &[])
+                .wait(
+                    1,
+                    "I saw the cat. We go home now.",
+                    &[],
+                    SETTLE_TIME - Duration::from_millis(300),
+                )
                 .is_empty()
         );
 
@@ -1408,6 +1513,128 @@ mod tests {
         assert_eq!(info.app, "");
         assert_eq!(info.sentence, "I saw teh cat.");
         assert_eq!(info.text, "teh");
+    }
+
+    #[test]
+    fn an_edit_after_the_suggestion_disappeared_gives_nothing() {
+        let text = "I saw a apple.";
+        let lint = lint_on(text, "a", 1, &[replace("an")]);
+        let mut session = Session::new();
+        assert_eq!(names(&session.poll(1, text, &[("AnA", lint)])), ["shown"]);
+
+        // "apple" becomes "pear": the suggestion on "a" is not shown anymore.
+        session.type_steps(1, &["I saw a pear."]);
+        assert!(
+            session
+                .wait(1, "I saw a pear.", &[], MISSING_TIME)
+                .is_empty()
+        );
+
+        session.type_steps(1, &["I saw one pear."]);
+        assert!(session.settle(1, "I saw one pear.").is_empty());
+    }
+
+    #[test]
+    fn a_suggestion_that_comes_back_before_the_missing_time_stays_tracked() {
+        let mut session = Session::new();
+        session.poll(1, TEXT, &[teh()]);
+
+        // The lint is not shown for a short time, for example while the user types next to it.
+        session.wait(1, TEXT, &[], MISSING_TIME - Duration::from_millis(500));
+        session.poll(1, TEXT, &[teh()]);
+        session.wait(1, TEXT, &[], MISSING_TIME - Duration::from_millis(500));
+
+        session.type_steps(1, &["I saw the cat. We go home now."]);
+        assert_eq!(
+            names(&session.settle(1, "I saw the cat. We go home now.")),
+            ["applied_manually"]
+        );
+    }
+
+    #[test]
+    fn a_new_suggestion_of_the_same_rule_replaces_the_old_one() {
+        let text = "We go home.";
+        let first = lint_on(text, "go", 0, &[replace("went")]);
+        let second = lint_on(text, "go", 0, &[replace("are going")]);
+        let mut session = Session::new();
+        session.poll(1, text, &[(LLM_ORIGIN_TAG, first)]);
+
+        // A new LLM check gives another suggestion at the same place.
+        let events = session.poll(1, text, &[(LLM_ORIGIN_TAG, second)]);
+        assert_eq!(names(&events), ["shown"]);
+
+        session.type_steps(1, &["We are going home."]);
+        let events = session.settle(1, "We are going home.");
+        assert_eq!(names(&events), ["applied_manually"]);
+        let Event::AppliedManually { applied, .. } = &events[0] else {
+            unreachable!()
+        };
+        assert_eq!(applied, "Replace with: “are going”");
+    }
+
+    #[test]
+    fn a_pending_edit_is_compared_only_when_its_field_is_polled_again() {
+        let mut session = Session::new();
+        session.poll(1, TEXT, &[teh()]);
+
+        // The user deletes "eh" and switches to another app for longer than the settle time.
+        session.type_steps(1, &["I saw t cat. We go home now."]);
+        assert!(
+            session
+                .wait(2, "Another app", &[], SETTLE_TIME * 2)
+                .is_empty()
+        );
+
+        // The user comes back and finishes the word.
+        assert!(
+            session
+                .poll(1, "I saw t cat. We go home now.", &[])
+                .is_empty()
+        );
+        session.type_steps(
+            1,
+            &[
+                "I saw th cat. We go home now.",
+                "I saw the cat. We go home now.",
+            ],
+        );
+        assert_eq!(
+            names(&session.settle(1, "I saw the cat. We go home now.")),
+            ["applied_manually"]
+        );
+    }
+
+    #[test]
+    fn a_fix_right_before_the_field_is_cleared_is_applied_manually() {
+        let mut session = Session::new();
+        session.poll(1, TEXT, &[teh()]);
+
+        // The user fixes the word and sends the message before the settle time.
+        session.type_steps(1, &["I saw the cat. We go home now."]);
+        let events = session.type_steps(1, &[""]);
+
+        assert_eq!(names(&events), ["applied_manually"]);
+    }
+
+    #[test]
+    fn a_hidden_suggestion_that_becomes_visible_is_not_hidden_anymore() {
+        let mut session = Session::new();
+        let llm = lint_on(TEXT, "teh", 0, &[replace("the")]);
+        session.poll_hidden(1, TEXT, &[teh()], std::slice::from_ref(&llm));
+
+        // The Harper lint is gone (for example after "add to dictionary"): the LLM lint shows.
+        session.poll(1, TEXT, &[(LLM_ORIGIN_TAG, llm.clone())]);
+
+        let events = session.action(UserAction::Applied {
+            rule_name: LLM_ORIGIN_TAG.to_owned(),
+            lint: llm,
+            source_text: TEXT.to_owned(),
+            suggestion: replace("the"),
+        });
+        let [Event::Applied { suggestion, .. }] = events.as_slice() else {
+            panic!("one applied event expected");
+        };
+        assert!(!suggestion.hidden);
     }
 
     #[test]
