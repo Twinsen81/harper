@@ -22,6 +22,8 @@ What the fork adds to Harper Desktop:
   macOS appearance (System Settings > Appearance), also when it changes while Harper runs.
 - A warm-up of the model when Harper starts (see "The model").
 - A fix for the position of the flyout card near the bottom of the screen.
+- An optional local log of the suggestions and of what you did with them, with a summary
+  script (see "Suggestion log"). It is off by default.
 - No automatic updates (see "Update").
 
 ## Requirements
@@ -113,6 +115,73 @@ Settings > General > "AI check (prototype)":
 - **Wait after typing**: the AI check starts after this time without changes. 600 ms is good.
 
 To turn off the AI check from a suggestion, use "Turn off AI check" in its popup.
+
+Settings > General > "Suggestion log (prototype)":
+
+- **Save a suggestion log (local only)**: on or off. Off by default. See "Suggestion log".
+
+## Suggestion log
+
+With "Save a suggestion log (local only)" on, Harper Desktop saves each suggestion in the
+other apps (Harper's rules and the AI check) and what you did with it. The data helps to find
+wrong suggestions. Harper's editor window is not logged.
+
+The log is in `~/Library/Application Support/harper-desktop/suggestion-log/`, one file per
+day (`YYYY-MM-DD.jsonl`, one JSON object per line). Harper deletes files that are older than
+30 days when it starts.
+
+**Privacy**: the log contains the text that you type, in plain text: the sentence around each
+suggestion and the text that you wrote instead. The log stays on your Mac. Harper never sends
+it anywhere. To delete it, turn the setting off, then run:
+
+```sh
+rm -r "$HOME/Library/Application Support/harper-desktop/suggestion-log"
+```
+
+The events (the `event` field of each line):
+
+- `shown`: a suggestion appears for the first time. It has the app's bundle id, the source
+  (`harper` with the rule name, or `llm`), the sentence, the place of the underlined text in
+  the sentence, the underlined text, all suggestions and the message (for the AI check, its
+  reason). `hidden: true` marks an AI fix that the overlay does not show, because one of
+  Harper's suggestions covers the same text. The same suggestion in the same sentence is
+  logged once (until Harper restarts).
+- `applied` (`how`: `popup` or `fix_all`), `ignored`, `added_to_dictionary` (with the word) and
+  `rule_disabled` (also "Turn off AI check"): the popup actions.
+- `fix_all`: one per "Fix all" click, with the edits, or the reason why nothing was written
+  (`nothing_to_fix`, `text_changed`, `cancelled`, `busy`, `write_failed`).
+- `fixed_differently`: you changed the underlined text by hand to a text that is not a
+  suggestion (`new_text`). This is the most useful signal for a wrong suggestion.
+- `applied_manually`: you typed one of the suggestions by hand.
+- `gone`: the underlined text was deleted (`deleted`), the text field became empty, for
+  example after you sent a chat message (`cleared`), or an edit changed text outside the
+  sentence (`changed_too_much`).
+- `llm_check`: one per AI check of a sentence: `correct`, `fixed` (with the fixes), `rejected`
+  (a guard rejected the model's change; `rejected` has the guard) or `failed` (with the error),
+  and `duration_ms`. The time is the time of the request for the whole batch of sentences,
+  with the wait for an earlier request.
+
+How the manual edits are found: when the text of the same text field changes and the edit
+touches an underlined text, Harper waits until the text has not changed for 3 seconds. Then it
+compares the new text with the suggestions. A suggestion that leaves the screen because you
+moved to another app or field is not `gone`. A suggestion that disappears without an edit of
+its text (for example after an edit of another word) gives no event. When the whole text of a
+field changes to an unrelated text (for example another Slack channel), Harper forgets its
+suggestions without events.
+
+Summary script (Python 3 standard library only):
+
+```sh
+python3 scripts/suggestion-log-summary.py
+python3 scripts/suggestion-log-summary.py --since 2026-12-08
+python3 scripts/suggestion-log-summary.py --dir scripts/testdata/suggestion-log
+```
+
+It prints a table with the number of suggestions per source (each Harper rule, the AI check,
+and the hidden AI fixes) that were shown, applied, ignored, fixed differently, applied
+manually or gone, then the AI suggestions that you fixed differently or ignored (sentence,
+suggestion, reason, what you wrote), then a summary of the AI checks and of "Fix all". Lines
+that are not valid are skipped with a warning.
 
 ## Update
 
