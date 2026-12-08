@@ -101,6 +101,11 @@ function toggleEnabled() {
 	void save(next ? { ...next, enabled: !next.enabled } : null);
 }
 
+function toggleSuggestionLog() {
+	const next = settingsFromInputs();
+	void save(next ? { ...next, suggestionLog: !next.suggestionLog } : null);
+}
+
 async function testConnection() {
 	const next = settingsFromInputs();
 	if (!next) {
@@ -204,4 +209,27 @@ async function testConnection() {
   {#if testResult}
     <p class="result-summary">{testResult}</p>
   {/if}
+</div>
+
+<div class="stanza">
+  <div class="eyebrow">Suggestion log (prototype)</div>
+  <p class="section-copy">
+    Saves each suggestion of Harper and of the AI check, and what you did with it, to a file on
+    this computer. The log contains your text in plain text. It is never sent anywhere.
+  </p>
+  <div class="rows">
+    <SettingRow top>
+      <strong>Save a suggestion log (local only)</strong>
+      <p>One file per day in the suggestion-log folder of Harper's settings folder.</p>
+      <Checkbox
+        slot="control"
+        appearance="settings"
+        checked={settings?.suggestionLog ?? false}
+        disabled={isLoading || isSaving || !settings}
+        on:click={toggleSuggestionLog}
+      >
+        {#if settings?.suggestionLog}<CheckIcon className="control-icon" />{/if}
+      </Checkbox>
+    </SettingRow>
+  </div>
 </div>
