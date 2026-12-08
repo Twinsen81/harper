@@ -15,9 +15,11 @@
 //!   another app.
 //! - Popup actions and "Fix all" ([`UserAction`]) end the tracking of their suggestions.
 //! - Suggestions that disappear without an edit (for example after an edit of another word, or
-//!   after a new LLM check) give no event. The tracker forgets such a suggestion when the polls
-//!   of its field do not contain it for [`MISSING_TIME`], or at once when the same rule shows
-//!   another suggestion at its place. A later edit of its text then gives no event.
+//!   after a new LLM check) give no event. When the polls of its field do not contain such a
+//!   suggestion for [`MISSING_TIME`], it is withdrawn: a later edit of its text, or an empty
+//!   field, forgets it without an event. When the same lint comes back at its place, it is
+//!   tracked again without a second `shown`. A new suggestion of the same rule at its place
+//!   replaces a missing suggestion at once.
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -38,14 +40,15 @@ use crate::typing_hold::TextEdit;
 pub const SETTLE_TIME: Duration = Duration::from_secs(3);
 
 /// An untouched suggestion that the polls of its field do not contain for this time is
-/// forgotten. It is longer than the typing hold and the settle time, so that a suggestion that
-/// is hidden for a short time (while the user types next to it, or while the LLM checks the
-/// sentence again) stays tracked.
+/// withdrawn. It is longer than the typing hold and the settle time, so that an edit of a
+/// suggestion that is hidden for a short time (while the user types next to it, or while the
+/// LLM checks the sentence again) is still compared.
 pub const MISSING_TIME: Duration = Duration::from_secs(6);
 
 /// A field that has no poll for this time was not on screen. When it comes back, its settle
-/// time and the missing time of its suggestions start again.
-pub const AWAY_TIME: Duration = Duration::from_secs(1);
+/// time and the missing time of its suggestions start again. It is longer than one read of a
+/// long text.
+pub const AWAY_TIME: Duration = Duration::from_secs(2);
 
 /// The number of text fields that the tracker remembers. The oldest is forgotten first.
 const MAX_FIELDS: usize = 32;
@@ -136,7 +139,7 @@ impl Tracker {
         }
 
         events.extend(field.add_lints(&observation, &mut self.shown, now));
-        field.forget_missing(now);
+        field.withdraw_missing(now);
         if now.duration_since(field.changed_at) >= SETTLE_TIME {
             events.extend(field.resolve());
         }
@@ -356,27 +359,30 @@ impl Field {
     /// Moves the items to the new text of the field.
     ///
     /// An empty field (for example after a chat message was sent) ends all items at once: the
-    /// pending items are compared with the last text, and the others are `gone`. The user can
-    /// type the next text before the settle time. A new text that has (almost) nothing in
-    /// common with the old one is new content, for example another chat channel in the same
-    /// message field: its items are forgotten without events.
+    /// pending items are compared with the last text, the items that are not on screen are
+    /// forgotten, and the others are `gone`. The user can type the next text before the settle
+    /// time. A new text that has (almost) nothing in common with the old one is new content,
+    /// for example another chat channel in the same message field: its items are forgotten
+    /// without events.
     fn follow_text(&mut self, text: &str, now: Instant) -> Vec<Event> {
         let edit = TextEdit::between(&self.text, text);
         let events = if text.trim().is_empty() {
             let mut events = self.resolve();
-            events.extend(self.items.drain(..).map(|item| Event::Gone {
-                suggestion: item.info,
-                reason: GoneReason::Cleared,
-            }));
+            events.extend(
+                self.items
+                    .drain(..)
+                    .filter(|item| !item.is_missing())
+                    .map(|item| Event::Gone {
+                        suggestion: item.info,
+                        reason: GoneReason::Cleared,
+                    }),
+            );
             events
         } else if is_new_content(&self.text, text, &edit) {
             self.items.clear();
             Vec::new()
         } else {
-            let chars: Vec<char> = text.chars().collect();
-            for item in &mut self.items {
-                item.follow(&edit, &chars);
-            }
+            self.follow_edit(&edit, text);
             Vec::new()
         };
 
@@ -389,12 +395,19 @@ impl Field {
     /// Moves the items through an edit that an action wrote.
     fn follow_known_edit(&mut self, text: String) {
         let edit = TextEdit::between(&self.text, &text);
-        let chars: Vec<char> = text.chars().collect();
-        for item in &mut self.items {
-            item.follow(&edit, &chars);
-        }
+        self.follow_edit(&edit, &text);
         self.text = text;
         self.last_lints = None;
+    }
+
+    /// Moves the items through `edit`. `text` is the text after the edit. A withdrawn item
+    /// that the edit touches is forgotten without an event.
+    fn follow_edit(&mut self, edit: &TextEdit, text: &str) {
+        let chars: Vec<char> = text.chars().collect();
+        for item in &mut self.items {
+            item.follow(edit, &chars);
+        }
+        self.items.retain(|item| !(item.touched && item.withdrawn));
     }
 
     /// Marks the untouched items that the poll does not contain as missing, adds an item for
@@ -432,6 +445,7 @@ impl Field {
             match polled.iter().find(|(rule, lint, _)| item.is_at(rule, lint)) {
                 Some((_, _, is_hidden)) => {
                     item.missing_since = None;
+                    item.withdrawn = false;
                     item.info.hidden = *is_hidden;
                 }
                 None => {
@@ -445,7 +459,7 @@ impl Field {
             .filter(|(rule, lint, _)| !self.items.iter().any(|item| item.is_at(rule, lint)))
             .collect();
         self.items.retain(|item| {
-            item.missing_since.is_none()
+            !item.is_missing()
                 || !new.iter().any(|(rule, lint, _)| {
                     item.info.rule == *rule
                         && (overlaps(item.region, lint.span) || item.region == lint.span)
@@ -474,12 +488,16 @@ impl Field {
         events
     }
 
-    /// Forgets the untouched items that the polls did not contain for [`MISSING_TIME`].
-    fn forget_missing(&mut self, now: Instant) {
-        self.items.retain(|item| {
-            item.missing_since
-                .is_none_or(|since| now.duration_since(since) < MISSING_TIME)
-        });
+    /// Withdraws the untouched items that the polls did not contain for [`MISSING_TIME`].
+    fn withdraw_missing(&mut self, now: Instant) {
+        for item in &mut self.items {
+            if item
+                .missing_since
+                .is_some_and(|since| now.duration_since(since) >= MISSING_TIME)
+            {
+                item.withdrawn = true;
+            }
+        }
     }
 
     /// Removes the items that one of `parts` applies, and returns an `applied` event for each.
@@ -487,7 +505,9 @@ impl Field {
         let mut events = Vec::new();
         self.items.retain(|item| {
             let applied = item.suggestions.iter().find(|suggestion| {
-                !item.touched && parts.contains(&suggestion_edit(item.region, suggestion))
+                !item.touched
+                    && !item.withdrawn
+                    && parts.contains(&suggestion_edit(item.region, suggestion))
             });
             match applied {
                 Some(suggestion) => {
@@ -560,6 +580,9 @@ struct Item {
     left_sentence: bool,
     /// The first poll that did not contain this untouched item, since it was last contained.
     missing_since: Option<Instant>,
+    /// The polls did not contain this item for [`MISSING_TIME`]. An edit of its text gives no
+    /// event.
+    withdrawn: bool,
 }
 
 /// The result of the comparison of a pending item.
@@ -589,7 +612,13 @@ impl Item {
             touched: false,
             left_sentence: false,
             missing_since: None,
+            withdrawn: false,
         }
+    }
+
+    /// Whether the last polls did not contain this item.
+    fn is_missing(&self) -> bool {
+        self.missing_since.is_some() || self.withdrawn
     }
 
     /// Whether this untouched item is the suggestion of `lint` of the rule `rule`.
@@ -1532,6 +1561,78 @@ mod tests {
 
         session.type_steps(1, &["I saw one pear."]);
         assert!(session.settle(1, "I saw one pear.").is_empty());
+    }
+
+    #[test]
+    fn a_slow_llm_check_of_an_edited_sentence_keeps_the_suggestion() {
+        let text = "We go home.";
+        let mut session = Session::new();
+        assert_eq!(
+            names(&session.poll(
+                1,
+                text,
+                &[(LLM_ORIGIN_TAG, lint_on(text, "go", 0, &[replace("went")]))]
+            )),
+            ["shown"]
+        );
+
+        // The user adds " now" to the sentence over 4 s. The LLM lint is not shown until the new check of the
+        // sentence is done, 3.5 s later.
+        let mut events = Vec::new();
+        for typed in [
+            "We go home .",
+            "We go home n.",
+            "We go home no.",
+            "We go home now.",
+        ] {
+            events.extend(session.wait(1, typed, &[], Duration::from_secs(1)));
+        }
+        let edited = "We go home now.";
+        events.extend(session.wait(1, edited, &[], Duration::from_millis(3500)));
+        let moved = lint_on(edited, "go", 0, &[replace("went")]);
+        events.extend(session.poll(1, edited, &[(LLM_ORIGIN_TAG, moved)]));
+        assert!(events.is_empty(), "{:?}", names(&events));
+
+        // The suggestion is tracked again: a fix by hand is logged.
+        session.type_steps(1, &["We went home now."]);
+        assert_eq!(
+            names(&session.settle(1, "We went home now.")),
+            ["applied_manually"]
+        );
+    }
+
+    #[test]
+    fn a_cleared_field_gives_no_gone_for_a_suggestion_that_is_not_on_screen() {
+        let text = "I saw a apple.";
+        let lint = lint_on(text, "a", 1, &[replace("an")]);
+        let mut session = Session::new();
+        session.poll(1, text, &[("AnA", lint)]);
+
+        // "apple" becomes "pear", and the message is sent 1 s later.
+        session.type_steps(1, &["I saw a pear."]);
+        assert!(
+            session
+                .wait(1, "I saw a pear.", &[], Duration::from_secs(1))
+                .is_empty()
+        );
+
+        assert!(session.type_steps(1, &[""]).is_empty());
+    }
+
+    #[test]
+    fn a_pending_edit_settles_when_the_polls_are_slow() {
+        let mut session = Session::new();
+        session.poll(1, TEXT, &[teh()]);
+
+        // A long text: each read takes 1.05 s.
+        let fixed = "I saw the cat. We go home now.";
+        let mut events = session.poll(1, fixed, &[]);
+        for _ in 0..10 {
+            session.now += Duration::from_millis(1050);
+            events.extend(session.poll(1, fixed, &[]));
+        }
+
+        assert_eq!(names(&events), ["applied_manually"]);
     }
 
     #[test]
