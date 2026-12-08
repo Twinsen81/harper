@@ -176,13 +176,17 @@ impl TreeVisitor for RectCollector<'_> {
         let organized_lints = (self.lint_text.borrow_mut())(&string);
         if let Some(observation) = &self.observation {
             let mut observation = observation.borrow_mut();
-            let field = observation.field_ids.id_of(element);
-            (observation.observer)(&ObservedText {
-                field,
-                app: &self.bundle_id,
-                text: &string,
-                lints: &organized_lints,
-            });
+            if (observation.observer.is_active)() {
+                let field = observation.field_ids.id_of(element);
+                (observation.observer.observe)(&ObservedText {
+                    field,
+                    app: &self.bundle_id,
+                    text: &string,
+                    lints: &organized_lints,
+                });
+            } else {
+                observation.field_ids.forget_all();
+            }
         }
         let fix_all_writer = fix_all_writer(&target, &string, &self.handler);
 

@@ -18,7 +18,12 @@ pub struct ObservedText<'a> {
 }
 
 /// PROTOTYPE: called for each linted text field in each poll.
-pub type TextObserver = Box<dyn FnMut(&ObservedText)>;
+pub struct TextObserver {
+    /// Whether the observer wants the text fields now. While it is false, the broker does not
+    /// identify the fields and forgets the fields that it knows.
+    pub is_active: Box<dyn Fn() -> bool>,
+    pub observe: Box<dyn FnMut(&ObservedText)>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum AccessibilityPermissionStatus {

@@ -37,7 +37,7 @@ use tauri::Manager as _;
 use tracing::{Level, error};
 use tracing_subscriber::FmtSubscriber;
 
-use crate::os_broker::{AccessibilityPermissionStatus, ObservedText, OsBroker};
+use crate::os_broker::{AccessibilityPermissionStatus, ObservedText, OsBroker, TextObserver};
 use tokio::{
     io::{Stdin, Stdout},
     runtime::{Builder, Handle, Runtime},
@@ -362,25 +362,26 @@ pub fn run_highlighter(has_parent: bool) {
     let mut broker = platform_broker(is_integration_enabled);
 
     let observer_log = suggestion_log.clone();
+    let active_log = suggestion_log.clone();
     let observer_tracker = tracker.clone();
     let observer_hidden = hidden_llm_lints.clone();
-    broker.set_text_observer(Box::new(move |observed: &ObservedText| {
-        if !observer_log.is_enabled() {
-            return;
-        }
-        let hidden = observer_hidden.borrow();
-        let events = observer_tracker.borrow_mut().observe(
-            Observation {
-                field: observed.field,
-                app: observed.app,
-                text: observed.text,
-                lints: observed.lints,
-                hidden: hidden.of(observed.text),
-            },
-            Instant::now(),
-        );
-        observer_log.write(events);
-    }));
+    broker.set_text_observer(TextObserver {
+        is_active: Box::new(move || active_log.is_enabled()),
+        observe: Box::new(move |observed: &ObservedText| {
+            let hidden = observer_hidden.borrow();
+            let events = observer_tracker.borrow_mut().observe(
+                Observation {
+                    field: observed.field,
+                    app: observed.app,
+                    text: observed.text,
+                    lints: observed.lints,
+                    hidden: hidden.of(observed.text),
+                },
+                Instant::now(),
+            );
+            observer_log.write(events);
+        }),
+    });
 
     let lint_ignored_lints = ignored_lints.clone();
     let lint_linter = linter.clone();

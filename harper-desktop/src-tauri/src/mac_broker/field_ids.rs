@@ -38,6 +38,11 @@ impl<T: PartialEq + Clone> FieldIds<T> {
         }
         id
     }
+
+    /// Forgets all fields. A field that comes back gets a new id.
+    pub fn forget_all(&mut self) {
+        self.fields.clear();
+    }
 }
 
 #[cfg(test)]
@@ -70,5 +75,16 @@ mod tests {
         let again = ids.id_of(&0);
         assert_ne!(again, first);
         assert_eq!(ids.fields.len(), MAX_FIELDS);
+    }
+
+    #[test]
+    fn a_forgotten_field_gets_a_new_id() {
+        let mut ids = FieldIds::default();
+        let first = ids.id_of(&10);
+
+        ids.forget_all();
+
+        assert!(ids.fields.is_empty());
+        assert_ne!(ids.id_of(&10), first);
     }
 }
