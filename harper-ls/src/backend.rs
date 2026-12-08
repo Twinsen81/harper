@@ -516,7 +516,7 @@ impl Backend {
         tokio::spawn(async move {
             for batch in batches(&llm_config, to_check) {
                 match backend.llm.check_batch(&llm_config, dialect, batch).await {
-                    Ok(()) => backend.publish_llm_result(&uri).await,
+                    Ok(_) => backend.publish_llm_result(&uri).await,
                     Err(err) => warn!("Local LLM check failed: {err:#}"),
                 }
             }

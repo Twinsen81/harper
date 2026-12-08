@@ -221,7 +221,7 @@ impl Candidate {
 }
 
 /// The edit that `suggestion` makes on the lint at `span`.
-fn suggestion_edit(span: Span<char>, suggestion: &Suggestion) -> TextEdit {
+pub fn suggestion_edit(span: Span<char>, suggestion: &Suggestion) -> TextEdit {
     match suggestion {
         Suggestion::ReplaceWith(text) => TextEdit {
             span,

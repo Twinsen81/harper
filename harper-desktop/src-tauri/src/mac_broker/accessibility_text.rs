@@ -19,9 +19,18 @@ use std::{
     ptr,
 };
 
+use crate::os_broker::{ObservedText, TextObserver};
 use crate::rect::{ActionableLint, FixAllWriter, Rect};
 
 use super::LintCallback;
+use super::field_ids::FieldIds;
+
+/// PROTOTYPE: the observer of the linted text fields and the ids of the fields (see
+/// [`crate::os_broker::OsBroker::set_text_observer`]).
+pub struct TextObservation {
+    pub observer: TextObserver,
+    pub field_ids: FieldIds<AXUIElement>,
+}
 
 /// Outcome of asking macOS for the bounds of a text range.
 pub enum TextRangeBoundsProbe {
@@ -144,6 +153,7 @@ pub struct RectCollector<'a> {
     expected_rect_count: Cell<usize>,
     read_failed: Cell<bool>,
     lint_text: RefCell<&'a mut LintCallback<'a>>,
+    observation: Option<RefCell<&'a mut TextObservation>>,
 }
 
 impl TreeVisitor for RectCollector<'_> {
@@ -164,6 +174,20 @@ impl TreeVisitor for RectCollector<'_> {
 
         let mut rects = self.rects.borrow_mut();
         let organized_lints = (self.lint_text.borrow_mut())(&string);
+        if let Some(observation) = &self.observation {
+            let mut observation = observation.borrow_mut();
+            if (observation.observer.is_active)() {
+                let field = observation.field_ids.id_of(element);
+                (observation.observer.observe)(&ObservedText {
+                    field,
+                    app: &self.bundle_id,
+                    text: &string,
+                    lints: &organized_lints,
+                });
+            } else {
+                observation.field_ids.forget_all();
+            }
+        }
         let fix_all_writer = fix_all_writer(&target, &string, &self.handler);
 
         for (rule_name, lints) in organized_lints {
@@ -217,6 +241,7 @@ impl<'a> RectCollector<'a> {
         pid: i32,
         bundle_id: Arc<str>,
         handler: Arc<dyn TextHandler>,
+        observation: Option<&'a mut TextObservation>,
     ) -> Self {
         Self {
             pid,
@@ -226,6 +251,7 @@ impl<'a> RectCollector<'a> {
             expected_rect_count: Cell::new(0),
             read_failed: Cell::new(false),
             lint_text: RefCell::new(lint_text),
+            observation: observation.map(RefCell::new),
         }
     }
 
@@ -252,9 +278,10 @@ fn fix_all_writer(
     let handler = handler.clone();
 
     Rc::new(move |edits| {
-        if let Err(error) = write_edits(handler.as_ref(), &target, &snapshot, edits) {
+        write_edits(handler.as_ref(), &target, &snapshot, edits).map_err(|error| {
             eprintln!("Unable to fix all: {error}");
-        }
+            error.to_string()
+        })
     })
 }
 

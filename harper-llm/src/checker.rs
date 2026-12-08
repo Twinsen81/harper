@@ -141,14 +141,15 @@ impl LlmChecker {
             .collect()
     }
 
-    /// Checks one batch (see [`batches`]) and stores the outcomes in the cache.
-    /// The sentences are not pending anymore after this call, also when it fails.
+    /// Checks one batch (see [`batches`]), stores the outcomes in the cache and returns them
+    /// in the order of `batch`. The sentences are not pending anymore after this call, also
+    /// when it fails.
     pub async fn check_batch(
         &self,
         config: &LlmConfig,
         dialect: Dialect,
         batch: Vec<String>,
-    ) -> Result<()> {
+    ) -> Result<Vec<Outcome>> {
         let keys: Vec<CacheKey> = batch
             .iter()
             .map(|sentence| CacheKey::new(config, dialect, sentence))
@@ -164,13 +165,15 @@ impl LlmChecker {
         }
 
         let outcomes = result?;
-        let mut cache = self.cache.lock().unwrap();
-        for (key, outcome) in keys.into_iter().zip(outcomes) {
-            cache.put(key, Arc::new(outcome));
+        {
+            let mut cache = self.cache.lock().unwrap();
+            for (key, outcome) in keys.into_iter().zip(&outcomes) {
+                cache.put(key, Arc::new(outcome.clone()));
+            }
         }
         self.generation.fetch_add(1, Ordering::Release);
 
-        Ok(())
+        Ok(outcomes)
     }
 
     /// Checks one batch without the cache and returns one outcome per sentence.
@@ -626,12 +629,19 @@ mod tests {
 
         assert_eq!(checker.generation(), 0);
         let claimed = checker.claim(&config, Dialect::American, before.missing);
+        let mut outcomes = Vec::new();
         for batch in batches(&config, claimed) {
-            checker
+            let sentences = batch.len();
+            let batch_outcomes = checker
                 .check_batch(&config, Dialect::American, batch)
                 .await
                 .unwrap();
+            assert_eq!(batch_outcomes.len(), sentences);
+            outcomes.extend(batch_outcomes);
         }
+        // One outcome per sentence, in the order of the batch.
+        assert!(matches!(outcomes[0], Outcome::Fixed(_)));
+        assert_eq!(outcomes[1], Outcome::Correct);
 
         let after = checker.lookup(&config, Dialect::American, &document);
         let chars: Vec<char> = source.chars().collect();

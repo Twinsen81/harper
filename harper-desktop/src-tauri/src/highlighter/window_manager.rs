@@ -14,6 +14,7 @@ use super::Error;
 use super::IgnoreLint;
 use super::OpenSettings;
 use super::RefreshConfig;
+use super::ReportAction;
 use super::StartFixAll;
 use super::render_state::{HitTarget, RenderState};
 use super::window::Window;
@@ -40,6 +41,7 @@ pub struct WindowManager {
     refresh_config: RefreshConfig,
     open_settings: OpenSettings,
     start_fix_all: StartFixAll,
+    report_action: ReportAction,
 }
 
 pub struct WindowManagerCallbacks {
@@ -50,6 +52,7 @@ pub struct WindowManagerCallbacks {
     pub refresh_config: RefreshConfig,
     pub open_settings: OpenSettings,
     pub start_fix_all: StartFixAll,
+    pub report_action: ReportAction,
 }
 
 impl WindowManager {
@@ -77,6 +80,7 @@ impl WindowManager {
             refresh_config: callbacks.refresh_config,
             open_settings: callbacks.open_settings,
             start_fix_all: callbacks.start_fix_all,
+            report_action: callbacks.report_action,
         })
     }
 
@@ -99,6 +103,7 @@ impl WindowManager {
                 refresh_config: self.refresh_config,
                 open_settings: self.open_settings,
                 start_fix_all: self.start_fix_all,
+                report_action: self.report_action,
             },
         );
 
@@ -273,6 +278,7 @@ impl WindowManagerApp {
                 callbacks.disable_rule,
                 callbacks.open_settings,
                 callbacks.start_fix_all,
+                callbacks.report_action,
             ),
             os_broker,
             lint_text: callbacks.lint_text,

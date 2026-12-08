@@ -96,6 +96,21 @@ impl TextEdit {
         }
     }
 
+    /// The first changed char.
+    pub fn start(&self) -> usize {
+        self.start
+    }
+
+    /// The end of the replaced chars in the old text.
+    pub fn old_end(&self) -> usize {
+        self.old_end
+    }
+
+    /// The end of the inserted chars in the new text.
+    pub fn new_end(&self) -> usize {
+        self.new_end
+    }
+
     fn removed_len(&self) -> usize {
         self.old_end - self.start
     }

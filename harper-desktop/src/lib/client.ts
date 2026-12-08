@@ -61,6 +61,8 @@ export interface LlmSettings {
 	maxEditRatio: number;
 	structuredOutput: boolean;
 	idleMs: number;
+	/** Save a local log of the suggestions and the user's actions. */
+	suggestionLog: boolean;
 }
 
 export interface Integration {

@@ -260,6 +260,12 @@ impl Config {
         )
     }
 
+    /// PROTOTYPE: the folder of the suggestion log (see [`crate::suggestion_log`]). In tests,
+    /// it is in the temporary folder of [`Self::folder_path`].
+    pub fn suggestion_log_folder() -> Option<PathBuf> {
+        Self::folder_path().map(|path| path.join("suggestion-log"))
+    }
+
     #[allow(dead_code)]
     fn main_path() -> Option<PathBuf> {
         Self::folder_path().map(|path| path.join("config.json"))
