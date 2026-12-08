@@ -14,6 +14,7 @@ use harper_core::{Document, linting::Lint};
 use crate::fix_all::{LineEdit, VisibleLint};
 use crate::os_broker::{LintText, OsBroker};
 use crate::rect::ActionableLint;
+use crate::suggestion_log::UserAction;
 
 type IgnoreLint = Box<dyn FnMut(&Lint, &Document)>;
 type AddToDictionary = Box<dyn FnMut(&str)>;
@@ -25,6 +26,8 @@ type StartFixAll = Box<dyn FnMut(&str, Vec<VisibleLint>) -> PendingFixAll>;
 /// PROTOTYPE: one "Fix all" request. Returns the edits when they are ready, or `None` while it
 /// waits for the LLM. Call it again until it returns the edits.
 pub type PendingFixAll = Box<dyn FnMut() -> Option<Vec<LineEdit>>>;
+/// PROTOTYPE: reports a popup action to the suggestion log.
+type ReportAction = Box<dyn FnMut(&UserAction)>;
 
 /// Public entry point for the screen highlighter system.
 ///
@@ -36,8 +39,8 @@ pub struct Highlighter {
 }
 
 impl Highlighter {
-    // PROTOTYPE: `start_fix_all` is the eighth argument. Group the callbacks in one struct
-    // before merging.
+    // PROTOTYPE: `start_fix_all` and `report_action` are the eighth and ninth arguments. Group
+    // the callbacks in one struct before merging.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         os_broker: impl OsBroker + 'static,
@@ -48,6 +51,7 @@ impl Highlighter {
         refresh_config: impl FnMut() + 'static,
         open_settings: impl FnMut() + 'static,
         start_fix_all: impl FnMut(&str, Vec<VisibleLint>) -> PendingFixAll + 'static,
+        report_action: impl FnMut(&UserAction) + 'static,
     ) -> Result<Self, Error> {
         let lint_text: LintText = Box::new(lint_text);
         let ignore_lint: IgnoreLint = Box::new(ignore_lint);
@@ -56,6 +60,7 @@ impl Highlighter {
         let refresh_config: RefreshConfig = Box::new(refresh_config);
         let open_settings: OpenSettings = Box::new(open_settings);
         let start_fix_all: StartFixAll = Box::new(start_fix_all);
+        let report_action: ReportAction = Box::new(report_action);
 
         Ok(Self {
             window_manager: WindowManager::new(
@@ -68,6 +73,7 @@ impl Highlighter {
                     refresh_config,
                     open_settings,
                     start_fix_all,
+                    report_action,
                 },
             )?,
         })

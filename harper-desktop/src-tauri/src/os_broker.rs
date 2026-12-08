@@ -6,6 +6,20 @@ use crate::rect::ActionableLint;
 
 pub type LintText = Box<dyn FnMut(&str) -> BTreeMap<String, Vec<Lint>>>;
 
+/// PROTOTYPE: the text and the lints of one text field in one poll, for the suggestion log.
+pub struct ObservedText<'a> {
+    /// The id of the text field. The same field keeps its id while the broker remembers it.
+    pub field: u64,
+    /// The bundle id of the app.
+    pub app: &'a str,
+    pub text: &'a str,
+    /// The lints that the overlay shows, after the typing hold.
+    pub lints: &'a BTreeMap<String, Vec<Lint>>,
+}
+
+/// PROTOTYPE: called for each linted text field in each poll.
+pub type TextObserver = Box<dyn FnMut(&ObservedText)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum AccessibilityPermissionStatus {
     Granted,
@@ -42,6 +56,10 @@ pub trait OsBroker {
         &mut self,
         lint_text: &mut dyn FnMut(&str) -> BTreeMap<String, Vec<Lint>>,
     ) -> Option<Vec<ActionableLint>>;
+
+    /// PROTOTYPE: sets the observer that [`Self::get_boxes`] calls for each linted text field.
+    /// Brokers that cannot identify text fields ignore it.
+    fn set_text_observer(&mut self, _observer: TextObserver) {}
 
     /// Grab the position of the user's cursor on the screen.
     fn cursor_position(&self) -> Option<egui::Pos2>;

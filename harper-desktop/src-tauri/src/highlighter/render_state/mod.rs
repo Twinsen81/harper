@@ -17,11 +17,15 @@ use self::{
         render_lint_card, row_count, sidebar_target,
     },
 };
-use super::{AddToDictionary, DisableRule, IgnoreLint, OpenSettings, PendingFixAll, StartFixAll};
+use super::{
+    AddToDictionary, DisableRule, IgnoreLint, OpenSettings, PendingFixAll, ReportAction,
+    StartFixAll,
+};
 use crate::{
     fix_all::VisibleLint,
     lint_kind_color::lint_kind_color,
     rect::{ActionableLint, Rect},
+    suggestion_log::{FixAllResult, UserAction},
 };
 
 /// A lint marker, popup, or empty overlay region found during cursor hit-testing.
@@ -88,6 +92,10 @@ pub struct RenderState {
     /// PROTOTYPE: the "Fix all" request that waits for the LLM. It is not part of the popup
     /// session: new LLM lints can arrive during the wait and change the lint indices.
     fix_all: Option<FixAllSession>,
+
+    /// PROTOTYPE: called for each popup action and each end of "Fix all", for the suggestion
+    /// log.
+    report_action: ReportAction,
 }
 
 /// PROTOTYPE: a "Fix all" request for the text field with the text `source_text`.
@@ -106,6 +114,7 @@ impl RenderState {
         disable_rule: DisableRule,
         open_settings: OpenSettings,
         start_fix_all: StartFixAll,
+        report_action: ReportAction,
     ) -> Self {
         let mut state = Self {
             last_lints: None,
@@ -123,6 +132,7 @@ impl RenderState {
             open_settings,
             start_fix_all,
             fix_all: None,
+            report_action,
         };
         state.set_lints(rects);
         state
@@ -176,6 +186,17 @@ impl RenderState {
         self.last_lints.as_deref().unwrap_or_default()
     }
 
+    /// The rule name, the lint and the source text of the lint at `index`.
+    fn lint_parts(&self, index: usize) -> Option<(String, harper_core::linting::Lint, String)> {
+        self.lints().get(index).map(|actionable_lint| {
+            (
+                actionable_lint.rule_name.clone(),
+                actionable_lint.lint.clone(),
+                actionable_lint.source_text.clone(),
+            )
+        })
+    }
+
     /// PROTOTYPE: while "Fix all" waits, the popup stays on the clicked lint when only its index
     /// changes, so that the working state stays visible. Returns the lint's index in `lints`.
     fn fix_all_lint_index(&self, lints: &[ActionableLint]) -> Option<usize> {
@@ -214,13 +235,17 @@ impl RenderState {
     /// PROTOTYPE: starts "Fix all" for the text field of the lint at `index` with all its
     /// visible lints, unless a request already waits. Writes at once when the edits are ready.
     fn start_fix_all(&mut self, index: usize) {
-        if self.fix_all.is_some() {
-            eprintln!("Fix all: another request waits, the click is ignored");
-            return;
-        }
         let Some(source_text) = self.lints().get(index).map(|lint| lint.source_text.clone()) else {
             return;
         };
+        if self.fix_all.is_some() {
+            eprintln!("Fix all: another request waits, the click is ignored");
+            (self.report_action)(&UserAction::FixAll {
+                source_text,
+                result: FixAllResult::Busy,
+            });
+            return;
+        }
 
         let visible = self
             .lints()
@@ -259,14 +284,27 @@ impl RenderState {
             .iter()
             .find(|lint| lint.source_text == source_text)
             .and_then(ActionableLint::fix_all_writer);
-        match writer {
-            Some(_) if edits.is_empty() => eprintln!("Fix all: nothing to fix"),
+        let result = match writer {
+            Some(_) if edits.is_empty() => {
+                eprintln!("Fix all: nothing to fix");
+                FixAllResult::NothingToFix
+            }
             Some(writer) => {
                 eprintln!("Fix all: writing {} edits", edits.len());
-                writer(&edits);
+                match writer(&edits) {
+                    Ok(()) => FixAllResult::Written(edits),
+                    Err(error) => FixAllResult::WriteFailed { edits, error },
+                }
             }
-            None => eprintln!("Fix all: the text changed, nothing is written"),
-        }
+            None => {
+                eprintln!("Fix all: the text changed, nothing is written");
+                FixAllResult::TextChanged
+            }
+        };
+        (self.report_action)(&UserAction::FixAll {
+            source_text,
+            result,
+        });
 
         self.close_popup();
         true
@@ -321,8 +359,12 @@ impl RenderState {
     /// Closes the popup at the user's request: the close button, Escape, or a click outside.
     /// PROTOTYPE: this also cancels a waiting "Fix all" request.
     pub fn dismiss_popup(&mut self) {
-        if self.fix_all.take().is_some() {
+        if let Some(session) = self.fix_all.take() {
             eprintln!("Fix all: cancelled");
+            (self.report_action)(&UserAction::FixAll {
+                source_text: session.source_text,
+                result: FixAllResult::Cancelled,
+            });
         }
         self.close_popup();
     }
@@ -369,6 +411,82 @@ impl RenderState {
     /// Returns the visible card bounds from the most recent owner frame, not maximum layout sizes.
     pub fn popup_layout(&self) -> Option<PopupLayout> {
         self.rendered_popup
+    }
+
+    /// Runs the popup action `action` on the lint at `index`.
+    fn handle_action(&mut self, index: usize, action: LintCardAction) {
+        match action {
+            LintCardAction::Close => self.dismiss_popup(),
+            LintCardAction::OpenSettings => {
+                (self.open_settings)();
+                self.close_popup();
+            }
+            LintCardAction::HoverSuggestion(suggestion) => {
+                self.shown_suggestion = Some(suggestion);
+            }
+            LintCardAction::ApplySuggestion(suggestion) => {
+                eprintln!("Popup: apply suggestion");
+                if let Some(actionable_lint) = self
+                    .last_lints
+                    .as_mut()
+                    .and_then(|lints| lints.get_mut(index))
+                {
+                    (self.report_action)(&UserAction::Applied {
+                        rule_name: actionable_lint.rule_name.clone(),
+                        lint: actionable_lint.lint.clone(),
+                        source_text: actionable_lint.source_text.clone(),
+                        suggestion: suggestion.clone(),
+                    });
+                    actionable_lint.apply_suggestion(suggestion);
+                }
+
+                self.close_popup();
+            }
+            LintCardAction::FixAll => {
+                eprintln!("Popup: fix all");
+                self.start_fix_all(index);
+            }
+            LintCardAction::IgnoreLint => {
+                if let Some((rule_name, lint, source_text)) = self.lint_parts(index) {
+                    let document = Document::new_markdown_default_curated(&source_text);
+                    (self.ignore_lint)(&lint, &document);
+                    (self.report_action)(&UserAction::Ignored {
+                        rule_name,
+                        lint,
+                        source_text,
+                    });
+                }
+
+                self.close_popup();
+            }
+            LintCardAction::AddToDictionary => {
+                if let Some((rule_name, lint, source_text)) = self.lint_parts(index) {
+                    let document = Document::new_markdown_default_curated(&source_text);
+                    let word = lint.get_str(document.get_source());
+                    (self.add_to_dictionary)(&word);
+                    (self.report_action)(&UserAction::AddedToDictionary {
+                        rule_name,
+                        lint,
+                        source_text,
+                        word,
+                    });
+                }
+
+                self.close_popup();
+            }
+            LintCardAction::DisableRule => {
+                if let Some((rule_name, lint, source_text)) = self.lint_parts(index) {
+                    (self.disable_rule)(&rule_name);
+                    (self.report_action)(&UserAction::RuleDisabled {
+                        rule_name,
+                        lint,
+                        source_text,
+                    });
+                }
+
+                self.close_popup();
+            }
+        }
     }
 
     /// Draws highlights and the active popup from the same state used by hit-testing so visible
@@ -452,74 +570,8 @@ impl RenderState {
             }
             let discarded = ui.ctx().will_discard();
             let action = if discarded { None } else { action };
-            match action {
-                Some(LintCardAction::Close) => self.dismiss_popup(),
-                Some(LintCardAction::OpenSettings) => {
-                    (self.open_settings)();
-                    self.close_popup();
-                }
-                Some(LintCardAction::HoverSuggestion(suggestion)) => {
-                    self.shown_suggestion = Some(suggestion);
-                }
-                Some(LintCardAction::ApplySuggestion(suggestion)) => {
-                    eprintln!("Popup: apply suggestion");
-                    if let Some(actionable_lint) = self
-                        .last_lints
-                        .as_mut()
-                        .and_then(|lints| lints.get_mut(index))
-                    {
-                        actionable_lint.apply_suggestion(suggestion);
-                    }
-
-                    self.close_popup();
-                }
-                Some(LintCardAction::FixAll) => {
-                    eprintln!("Popup: fix all");
-                    self.start_fix_all(index);
-                }
-                Some(LintCardAction::IgnoreLint) => {
-                    if let Some((lint, source_text)) =
-                        self.lints().get(index).map(|actionable_lint| {
-                            (
-                                actionable_lint.lint.clone(),
-                                actionable_lint.source_text.clone(),
-                            )
-                        })
-                    {
-                        let document = Document::new_markdown_default_curated(&source_text);
-                        (self.ignore_lint)(&lint, &document);
-                    }
-
-                    self.close_popup();
-                }
-                Some(LintCardAction::AddToDictionary) => {
-                    if let Some((lint, source_text)) =
-                        self.lints().get(index).map(|actionable_lint| {
-                            (
-                                actionable_lint.lint.clone(),
-                                actionable_lint.source_text.clone(),
-                            )
-                        })
-                    {
-                        let document = Document::new_markdown_default_curated(&source_text);
-                        let word = lint.get_str(document.get_source());
-                        (self.add_to_dictionary)(&word);
-                    }
-
-                    self.close_popup();
-                }
-                Some(LintCardAction::DisableRule) => {
-                    if let Some(rule_name) = self
-                        .lints()
-                        .get(index)
-                        .map(|actionable_lint| actionable_lint.rule_name.clone())
-                    {
-                        (self.disable_rule)(&rule_name);
-                    }
-
-                    self.close_popup();
-                }
-                None => {}
+            if let Some(action) = action {
+                self.handle_action(index, action);
             }
 
             // Actions happen after painting. Draw their result (including a cleared popup) on the
@@ -635,6 +687,7 @@ mod tests {
             Box::new(|_| {}),
             Box::new(|| {}),
             Box::new(|_, _| Box::new(|| Some(Vec::new()))),
+            Box::new(|_| {}),
         )
     }
 
@@ -869,7 +922,8 @@ mod tests {
         lint.source_text = source.to_owned();
         let writes = writes.clone();
         lint.with_fix_all_writer(Rc::new(move |edits| {
-            writes.borrow_mut().push(edits.to_vec())
+            writes.borrow_mut().push(edits.to_vec());
+            Ok(())
         }))
     }
 
@@ -887,6 +941,7 @@ mod tests {
                 let ready = ready.clone();
                 Box::new(move || ready.borrow_mut().take())
             }),
+            Box::new(|_| {}),
         )
     }
 
@@ -1046,6 +1101,181 @@ mod tests {
         assert!(!state.poll_fix_all());
         assert!(writes.borrow().is_empty());
         assert!(!state.has_popup());
+    }
+
+    type Reported = Rc<RefCell<Vec<UserAction>>>;
+
+    /// A state whose "Fix all" requests return the edits in `ready`, and that records each
+    /// reported action in `reported`.
+    fn reporting_state(
+        lints: Vec<ActionableLint>,
+        ready: &Ready,
+        reported: &Reported,
+    ) -> RenderState {
+        let ready = ready.clone();
+        let reported = reported.clone();
+        RenderState::new(
+            lints,
+            Box::new(|_, _| {}),
+            Box::new(|_| {}),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(move |_, _| {
+                let ready = ready.clone();
+                Box::new(move || ready.borrow_mut().take())
+            }),
+            Box::new(move |action| reported.borrow_mut().push(action.clone())),
+        )
+    }
+
+    #[test]
+    fn each_popup_action_is_reported_once_with_its_lint() {
+        let lint = lint_at(100.0);
+        let (rule_name, source_text) = (lint.rule_name.clone(), lint.source_text.clone());
+        let the = Suggestion::ReplaceWith("the".chars().collect());
+        let cases = [
+            (
+                LintCardAction::ApplySuggestion(the.clone()),
+                UserAction::Applied {
+                    rule_name: rule_name.clone(),
+                    lint: lint.lint.clone(),
+                    source_text: source_text.clone(),
+                    suggestion: the,
+                },
+            ),
+            (
+                LintCardAction::IgnoreLint,
+                UserAction::Ignored {
+                    rule_name: rule_name.clone(),
+                    lint: lint.lint.clone(),
+                    source_text: source_text.clone(),
+                },
+            ),
+            (
+                LintCardAction::AddToDictionary,
+                UserAction::AddedToDictionary {
+                    rule_name: rule_name.clone(),
+                    lint: lint.lint.clone(),
+                    source_text: source_text.clone(),
+                    word: "teh".to_owned(),
+                },
+            ),
+            (
+                LintCardAction::DisableRule,
+                UserAction::RuleDisabled {
+                    rule_name,
+                    lint: lint.lint.clone(),
+                    source_text,
+                },
+            ),
+        ];
+
+        for (action, expected) in cases {
+            let reported = Reported::default();
+            let mut state = reporting_state(vec![lint_at(100.0)], &Ready::default(), &reported);
+            state.open_popup(Some(0), || None);
+
+            state.handle_action(0, action);
+
+            assert_eq!(*reported.borrow(), [expected]);
+            assert!(!state.has_popup());
+        }
+    }
+
+    #[test]
+    fn popup_actions_without_a_change_are_not_reported() {
+        let reported = Reported::default();
+        let mut state = reporting_state(vec![lint_at(100.0)], &Ready::default(), &reported);
+        state.open_popup(Some(0), || None);
+
+        state.handle_action(0, LintCardAction::HoverSuggestion(1));
+        state.handle_action(0, LintCardAction::OpenSettings);
+        state.open_popup(Some(0), || None);
+        state.handle_action(0, LintCardAction::Close);
+
+        assert!(reported.borrow().is_empty());
+    }
+
+    /// Starts "Fix all" on a lint in "teh word" whose writer returns `write`, runs `then`, and
+    /// returns the reported actions.
+    fn fix_all_reports(
+        ready: Option<Vec<LineEdit>>,
+        write: Result<(), String>,
+        then: impl FnOnce(&mut RenderState, &Ready),
+    ) -> Vec<UserAction> {
+        let writes = Writes::default();
+        let mut lint = lint_in(100.0, "teh word", &writes);
+        let writer_writes = writes.clone();
+        lint = lint.with_fix_all_writer(Rc::new(move |edits| {
+            writer_writes.borrow_mut().push(edits.to_vec());
+            write.clone()
+        }));
+        let ready_now = Ready::new(RefCell::new(ready));
+        let reported = Reported::default();
+        let mut state = reporting_state(vec![lint], &ready_now, &reported);
+        state.open_popup(Some(0), || None);
+
+        state.start_fix_all(0);
+        then(&mut state, &ready_now);
+
+        reported.take()
+    }
+
+    fn fix_all_action(result: FixAllResult) -> UserAction {
+        UserAction::FixAll {
+            source_text: "teh word".to_owned(),
+            result,
+        }
+    }
+
+    #[test]
+    fn written_fix_all_is_reported_with_its_edits() {
+        let reported = fix_all_reports(Some(one_edit()), Ok(()), |_, _| {});
+
+        assert_eq!(
+            reported,
+            [fix_all_action(FixAllResult::Written(one_edit()))]
+        );
+    }
+
+    #[test]
+    fn failed_fix_all_write_is_reported_with_the_error() {
+        let reported = fix_all_reports(Some(one_edit()), Err("no access".to_owned()), |_, _| {});
+
+        assert_eq!(
+            reported,
+            [fix_all_action(FixAllResult::WriteFailed {
+                edits: one_edit(),
+                error: "no access".to_owned()
+            })]
+        );
+    }
+
+    #[test]
+    fn fix_all_without_edits_is_reported_as_nothing_to_fix() {
+        let reported = fix_all_reports(Some(Vec::new()), Ok(()), |_, _| {});
+
+        assert_eq!(reported, [fix_all_action(FixAllResult::NothingToFix)]);
+    }
+
+    #[test]
+    fn fix_all_after_a_text_change_is_reported_as_text_changed() {
+        let reported = fix_all_reports(None, Ok(()), |state, ready| {
+            state.set_lints(vec![lint_in(100.0, "teh words", &Writes::default())]);
+            *ready.borrow_mut() = Some(one_edit());
+            state.poll_fix_all();
+        });
+
+        assert_eq!(reported, [fix_all_action(FixAllResult::TextChanged)]);
+    }
+
+    #[test]
+    fn cancelled_and_busy_fix_all_are_reported() {
+        let reported = fix_all_reports(None, Ok(()), |state, _| state.dismiss_popup());
+        assert_eq!(reported, [fix_all_action(FixAllResult::Cancelled)]);
+
+        let reported = fix_all_reports(None, Ok(()), |state, _| state.start_fix_all(0));
+        assert_eq!(reported, [fix_all_action(FixAllResult::Busy)]);
     }
 
     #[test]

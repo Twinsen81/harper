@@ -13,6 +13,9 @@ pub struct LlmSettings {
     /// The LLM check starts only after the text has not changed for this time.
     /// Harper's own rules do not wait for it.
     pub idle_ms: u64,
+    /// Save a local log of the suggestions and the user's actions (see
+    /// [`crate::suggestion_log`]). The log has the user's text in plain text.
+    pub suggestion_log: bool,
 }
 
 impl Default for LlmSettings {
@@ -24,6 +27,7 @@ impl Default for LlmSettings {
                 ..LlmConfig::default()
             },
             idle_ms: 1500,
+            suggestion_log: false,
         }
     }
 }
@@ -39,6 +43,7 @@ mod tests {
         assert_eq!(value["enabled"], false);
         assert_eq!(value["idleMs"], 1500);
         assert_eq!(value["completeSentencesOnly"], false);
+        assert_eq!(value["suggestionLog"], false);
         assert!(value.get("check").is_none());
     }
 
@@ -48,6 +53,7 @@ mod tests {
         settings.check.enabled = true;
         settings.check.model = "google/gemma-4-26b-a4b".to_owned();
         settings.idle_ms = 900;
+        settings.suggestion_log = true;
 
         let serialized = serde_json::to_string(&settings).unwrap();
 
@@ -55,5 +61,13 @@ mod tests {
             serde_json::from_str::<LlmSettings>(&serialized).unwrap(),
             settings
         );
+    }
+
+    #[test]
+    fn settings_without_the_suggestion_log_key_keep_it_off() {
+        let settings: LlmSettings = serde_json::from_str("{\"enabled\": true}").unwrap();
+
+        assert!(settings.check.enabled);
+        assert!(!settings.suggestion_log);
     }
 }

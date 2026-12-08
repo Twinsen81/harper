@@ -5,6 +5,7 @@ mod app_catalog;
 mod app_icons;
 mod appearance;
 mod core_foundation_utilities;
+mod field_ids;
 mod focused_target;
 mod focused_window_pid;
 mod input_state;
@@ -38,7 +39,7 @@ use std::{
     time::Instant,
 };
 
-use crate::os_broker::{AccessibilityPermissionStatus, AppSearchResult, OsBroker};
+use crate::os_broker::{AccessibilityPermissionStatus, AppSearchResult, OsBroker, TextObserver};
 use crate::rect::ActionableLint;
 
 pub use self::appearance::system_theme;
@@ -50,8 +51,9 @@ use self::accessibility_activation::{
     is_unsupported_accessibility_activation_error, release_accessibility_activation,
     set_enhanced_user_interface_preserving_previous, verify_accessibility_activation,
 };
-use self::accessibility_text::RectCollector;
+use self::accessibility_text::{RectCollector, TextObservation};
 use self::core_foundation_utilities::ax_element_attribute;
+use self::field_ids::FieldIds;
 use self::focused_target::FocusedTarget;
 use self::screenshot::ScreenshotPoll;
 use self::shown_target::ShownTarget;
@@ -81,6 +83,9 @@ pub struct MacBroker {
     /// The target of the lints that `get_boxes` returned last. Wrapped like `last_focused` and
     /// created on the first `get_boxes` call, so only the highlighter thread holds it.
     shown_target: Option<SendWrapper<ShownTarget<FocusedTarget>>>,
+    /// PROTOTYPE: the observer of the suggestion log. Wrapped like `last_focused`; only the
+    /// highlighter sets it.
+    text_observation: Option<SendWrapper<TextObservation>>,
 }
 
 impl MacBroker {
@@ -96,6 +101,7 @@ impl MacBroker {
             accessibility_activation: None,
             screenshot_poll: ScreenshotPoll::new(Instant::now()),
             shown_target: None,
+            text_observation: None,
         }
     }
 
@@ -367,6 +373,7 @@ impl MacBroker {
             pid,
             bundle_identifier.into(),
             self.text_handler.clone(),
+            self.text_observation.as_deref_mut(),
         );
 
         walker.walk(&focused, &collector);
@@ -398,6 +405,13 @@ impl OsBroker for MacBroker {
         self.shown_target
             .get_or_insert_with(|| SendWrapper::new(ShownTarget::default()))
             .decide(target, boxes)
+    }
+
+    fn set_text_observer(&mut self, observer: TextObserver) {
+        self.text_observation = Some(SendWrapper::new(TextObservation {
+            observer,
+            field_ids: FieldIds::default(),
+        }));
     }
 
     fn cursor_position(&self) -> Option<egui::Pos2> {

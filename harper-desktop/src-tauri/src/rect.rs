@@ -6,8 +6,8 @@ use harper_core::linting::{Lint, Suggestion};
 
 /// PROTOTYPE: writes the edits of "Fix all" into the text element of a lint. The edits are
 /// sorted by position and relative to the text that the lint was found in. All lints of one
-/// element share the writer.
-pub type FixAllWriter = Rc<dyn Fn(&[LineEdit])>;
+/// element share the writer. Returns the reason when the write failed.
+pub type FixAllWriter = Rc<dyn Fn(&[LineEdit]) -> Result<(), String>>;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {

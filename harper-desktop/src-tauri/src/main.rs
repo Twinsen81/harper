@@ -16,6 +16,7 @@ use crate::debounce::{DebounceState, DebounceStatus};
 use crate::fix_all::{Choice, LlmState, VisibleLint, choose_fixes, line_edits};
 use crate::highlighter::PendingFixAll;
 use crate::llm_worker::{EditorLlmCheck, LlmWorker, drop_user_dictionary_words, merge_llm_lints};
+use crate::suggestion_log::{Observation, SuggestionLog, Tracker, UserAction};
 use crate::typing_hold::TypingHold;
 use clap::Parser;
 use harper_core::{
@@ -36,7 +37,7 @@ use tauri::Manager as _;
 use tracing::{Level, error};
 use tracing_subscriber::FmtSubscriber;
 
-use crate::os_broker::{AccessibilityPermissionStatus, OsBroker};
+use crate::os_broker::{AccessibilityPermissionStatus, ObservedText, OsBroker};
 use tokio::{
     io::{Stdin, Stdout},
     runtime::{Builder, Handle, Runtime},
@@ -58,6 +59,7 @@ pub mod lint_kind_color;
 mod llm_worker;
 mod os_broker;
 pub mod rect;
+mod suggestion_log;
 mod typing_hold;
 
 #[cfg(target_os = "macos")]
@@ -276,6 +278,7 @@ pub fn popup_debug() {
         || {},
         || {},
         |_, _| Box::new(|| Some(Vec::new())),
+        |_| {},
     )
     .unwrap();
     highlighter.run_window_for_each_monitor().unwrap();
@@ -318,7 +321,22 @@ pub fn run_highlighter(has_parent: bool) {
     }));
     let debounce_ms = Rc::new(RefCell::new(startup_config.debounce_ms));
     let llm_settings = Rc::new(RefCell::new(startup_config.llm.clone()));
-    let llm_worker = Rc::new(RefCell::new(LlmWorker::new()));
+
+    // PROTOTYPE: the suggestion log. It writes nothing while its setting is off.
+    let suggestion_log =
+        Config::suggestion_log_folder().map_or_else(SuggestionLog::inactive, SuggestionLog::start);
+    let tracker = Rc::new(RefCell::new(Tracker::default()));
+    let hidden_llm_lints = Rc::new(RefCell::new(HiddenLlmLints::default()));
+    set_suggestion_log_enabled(
+        &suggestion_log,
+        &tracker,
+        &hidden_llm_lints,
+        startup_config.llm.suggestion_log,
+    );
+
+    let llm_worker = Rc::new(RefCell::new(
+        LlmWorker::new().with_log(suggestion_log.clone()),
+    ));
     let linter = Rc::new(RefCell::new(startup_linter));
     let config_snapshot = Rc::new(RefCell::new(startup_config));
 
@@ -341,7 +359,28 @@ pub fn run_highlighter(has_parent: bool) {
             }
         }
     });
-    let broker = platform_broker(is_integration_enabled);
+    let mut broker = platform_broker(is_integration_enabled);
+
+    let observer_log = suggestion_log.clone();
+    let observer_tracker = tracker.clone();
+    let observer_hidden = hidden_llm_lints.clone();
+    broker.set_text_observer(Box::new(move |observed: &ObservedText| {
+        if !observer_log.is_enabled() {
+            return;
+        }
+        let hidden = observer_hidden.borrow();
+        let events = observer_tracker.borrow_mut().observe(
+            Observation {
+                field: observed.field,
+                app: observed.app,
+                text: observed.text,
+                lints: observed.lints,
+                hidden: hidden.of(observed.text),
+            },
+            Instant::now(),
+        );
+        observer_log.write(events);
+    }));
 
     let lint_ignored_lints = ignored_lints.clone();
     let lint_linter = linter.clone();
@@ -351,6 +390,8 @@ pub fn run_highlighter(has_parent: bool) {
     let lint_snapshot = config_snapshot.clone();
     let lint_llm_settings = llm_settings.clone();
     let lint_llm_worker = llm_worker.clone();
+    let lint_log = suggestion_log.clone();
+    let lint_hidden = hidden_llm_lints.clone();
     let mut typing_hold = TypingHold::default();
 
     let ignore_client = client.clone();
@@ -386,6 +427,12 @@ pub fn run_highlighter(has_parent: bool) {
     let refresh_llm_settings = llm_settings.clone();
     let refresh_linter = linter.clone();
     let refresh_llm_worker = llm_worker.clone();
+    let refresh_log = suggestion_log.clone();
+    let refresh_tracker = tracker.clone();
+    let refresh_hidden = hidden_llm_lints.clone();
+
+    let action_log = suggestion_log.clone();
+    let action_tracker = tracker.clone();
 
     let fix_llm_settings = llm_settings.clone();
     let fix_llm_worker = llm_worker.clone();
@@ -417,7 +464,7 @@ pub fn run_highlighter(has_parent: bool) {
             &lint_ignored_lints.borrow(),
             make_document,
         );
-        add_llm_lints(
+        let hidden = add_llm_lints(
             &mut organized_lints,
             llm_lints,
             text,
@@ -425,7 +472,17 @@ pub fn run_highlighter(has_parent: bool) {
         );
 
         // After the merge, so that an LLM lint on the word being typed is held too.
-        typing_hold.hold(text, &mut organized_lints, Instant::now());
+        let now = Instant::now();
+        typing_hold.hold(text, &mut organized_lints, now);
+
+        // PROTOTYPE: the suggestion log also gets the hidden LLM lints, held in the same way.
+        if lint_log.is_enabled() {
+            let mut hidden = BTreeMap::from([(String::new(), hidden)]);
+            typing_hold.hold(text, &mut hidden, now);
+            lint_hidden
+                .borrow_mut()
+                .set(text, hidden.into_values().flatten().collect());
+        }
 
         organized_lints
     };
@@ -539,6 +596,12 @@ pub fn run_highlighter(has_parent: bool) {
                 ) {
                     refresh_debounce_state.borrow_mut().invalidate();
                 }
+                set_suggestion_log_enabled(
+                    &refresh_log,
+                    &refresh_tracker,
+                    &refresh_hidden,
+                    refresh_llm_settings.borrow().suggestion_log,
+                );
             }
             Err(error) => {
                 eprintln!("failed to refresh highlighter config: {error}");
@@ -580,6 +643,14 @@ pub fn run_highlighter(has_parent: bool) {
         })
     };
 
+    // PROTOTYPE: the popup actions for the suggestion log.
+    let report_action = move |action: &UserAction| {
+        if action_log.is_enabled() {
+            let events = action_tracker.borrow_mut().action(action, Instant::now());
+            action_log.write(events);
+        }
+    };
+
     if let Err(error) = Highlighter::new(
         broker,
         lint_text,
@@ -589,10 +660,48 @@ pub fn run_highlighter(has_parent: bool) {
         refresh_config,
         open_settings,
         start_fix_all,
+        report_action,
     )
     .and_then(Highlighter::run_window_for_each_monitor)
     {
         eprintln!("failed to run highlighter: {error}");
+    }
+}
+
+/// PROTOTYPE: the LLM lints that a Harper lint hid in the last linted text (see
+/// [`merge_llm_lints`]), for the suggestion log.
+#[derive(Default)]
+struct HiddenLlmLints {
+    text: String,
+    lints: Vec<Lint>,
+}
+
+impl HiddenLlmLints {
+    fn set(&mut self, text: &str, lints: Vec<Lint>) {
+        if self.text != text {
+            self.text = text.to_owned();
+        }
+        self.lints = lints;
+    }
+
+    /// The hidden lints of `text`, or none when the last linted text is another one.
+    fn of(&self, text: &str) -> &[Lint] {
+        if self.text == text { &self.lints } else { &[] }
+    }
+}
+
+/// PROTOTYPE: turns the suggestion log on or off. Off forgets all tracked text, so that no
+/// text of the user stays in memory for the log.
+fn set_suggestion_log_enabled(
+    log: &SuggestionLog,
+    tracker: &RefCell<Tracker>,
+    hidden_llm_lints: &RefCell<HiddenLlmLints>,
+    enabled: bool,
+) {
+    log.set_enabled(enabled);
+    if !enabled {
+        tracker.borrow_mut().clear();
+        *hidden_llm_lints.borrow_mut() = HiddenLlmLints::default();
     }
 }
 
@@ -665,14 +774,15 @@ fn apply_lint_config(
 }
 
 /// Adds the LLM lints to Harper's lints, without the LLM lints on user dictionary words.
+/// Returns the LLM lints that a Harper lint hides (see [`merge_llm_lints`]).
 fn add_llm_lints(
     organized_lints: &mut BTreeMap<String, Vec<Lint>>,
     llm_lints: Vec<Lint>,
     text: &str,
     user_dictionary: &MutableDictionary,
-) {
+) -> Vec<Lint> {
     let llm_lints = drop_user_dictionary_words(llm_lints, text, user_dictionary);
-    merge_llm_lints(organized_lints, llm_lints);
+    merge_llm_lints(organized_lints, llm_lints)
 }
 
 /// PROTOTYPE: removes the LLM lints on user dictionary words for "Fix all", like

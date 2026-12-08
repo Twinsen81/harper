@@ -24,6 +24,7 @@ use tokio::runtime::{Builder, Runtime};
 
 use crate::config::{Config, LlmSettings};
 use crate::fix_all::{LlmSentence, LlmState};
+use crate::suggestion_log::{SuggestionLog, llm_check_events};
 
 /// Shorter sentences are not sent: in chat apps they are mostly greetings and short answers.
 const MIN_SENTENCE_CHARS: usize = 15;
@@ -51,6 +52,8 @@ pub struct LlmWorker {
     retry_after: Arc<Mutex<Option<Instant>>>,
     /// The number of failed requests since the start.
     failures: Arc<AtomicU64>,
+    /// The log of the `llm_check` events. Only the highlighter has one.
+    log: Option<SuggestionLog>,
 }
 
 /// The LLM side of one "Fix all" request (see [`LlmWorker::fix_all_state`]).
@@ -93,7 +96,14 @@ impl LlmWorker {
             ignored_epoch: 0,
             retry_after: Default::default(),
             failures: Default::default(),
+            log: None,
         }
+    }
+
+    /// Writes one `llm_check` event per checked sentence to `log` while the log is enabled.
+    pub fn with_log(mut self, log: SuggestionLog) -> Self {
+        self.log = Some(log);
+        self
     }
 
     /// Call this when the ignored lints change.
@@ -254,14 +264,24 @@ impl LlmWorker {
         let retry_after = self.retry_after.clone();
         let failures = self.failures.clone();
         let config = config.clone();
+        let log = self.log.clone();
 
         self.runtime.spawn(async move {
             for batch in batches(&config, claimed) {
+                let started = Instant::now();
                 // Each failed batch is removed from the pending sentences, so it can be sent again.
-                if let Err(error) = checker.check_batch(&config, dialect, batch).await {
-                    eprintln!("LLM check failed: {error:#}");
+                let result = checker
+                    .check_batch(&config, dialect, batch.clone())
+                    .await
+                    .map_err(|error| format!("{error:#}"));
+                if let Err(error) = &result {
+                    eprintln!("LLM check failed: {error}");
                     *retry_after.lock().unwrap() = Some(Instant::now() + RETRY_DELAY);
                     failures.fetch_add(1, Ordering::SeqCst);
+                }
+                // PROTOTYPE: the time includes the wait for the request slot of the checker.
+                if let Some(log) = log.as_ref().filter(|log| log.is_enabled()) {
+                    log.write(llm_check_events(&batch, &result, started.elapsed()));
                 }
             }
         });
@@ -270,20 +290,22 @@ impl LlmWorker {
 
 /// Adds the LLM lints to Harper's lints. An LLM lint that overlaps a Harper lint is dropped:
 /// Harper's rules are more reliable, and two highlights on one word are hard to use.
-pub fn merge_llm_lints(organized_lints: &mut BTreeMap<String, Vec<Lint>>, llm_lints: Vec<Lint>) {
-    let kept: Vec<Lint> = llm_lints
-        .into_iter()
-        .filter(|llm_lint| {
-            !organized_lints
-                .values()
-                .flatten()
-                .any(|lint| lint.span.overlaps_with(llm_lint.span))
-        })
-        .collect();
+/// Returns the dropped LLM lints (PROTOTYPE: for the suggestion log).
+pub fn merge_llm_lints(
+    organized_lints: &mut BTreeMap<String, Vec<Lint>>,
+    llm_lints: Vec<Lint>,
+) -> Vec<Lint> {
+    let (kept, hidden): (Vec<Lint>, Vec<Lint>) = llm_lints.into_iter().partition(|llm_lint| {
+        !organized_lints
+            .values()
+            .flatten()
+            .any(|lint| lint.span.overlaps_with(llm_lint.span))
+    });
 
     if !kept.is_empty() {
         organized_lints.insert(LLM_ORIGIN_TAG.to_owned(), kept);
     }
+    hidden
 }
 
 /// Removes the LLM lints on a word of the user dictionary. The LLM can change the spelling of a
@@ -482,19 +504,21 @@ mod tests {
     fn merge_drops_llm_lints_that_overlap_harper_lints() {
         let mut organized = BTreeMap::from([("SpellCheck".to_owned(), vec![lint(0, 4)])]);
 
-        merge_llm_lints(&mut organized, vec![lint(2, 6), lint(10, 12)]);
+        let hidden = merge_llm_lints(&mut organized, vec![lint(2, 6), lint(10, 12)]);
 
         assert_eq!(organized[LLM_ORIGIN_TAG], vec![lint(10, 12)]);
         assert_eq!(organized["SpellCheck"], vec![lint(0, 4)]);
+        assert_eq!(hidden, vec![lint(2, 6)]);
     }
 
     #[test]
     fn merge_adds_nothing_when_all_llm_lints_overlap() {
         let mut organized = BTreeMap::from([("SpellCheck".to_owned(), vec![lint(0, 4)])]);
 
-        merge_llm_lints(&mut organized, vec![lint(1, 2)]);
+        let hidden = merge_llm_lints(&mut organized, vec![lint(1, 2)]);
 
         assert!(!organized.contains_key(LLM_ORIGIN_TAG));
+        assert_eq!(hidden, vec![lint(1, 2)]);
     }
 
     #[test]
@@ -888,6 +912,115 @@ mod tests {
         );
 
         assert_eq!(state, Some(LlmState::Unavailable));
+    }
+
+    /// A log in a new folder in the temporary directory, enabled.
+    fn temp_log(name: &str) -> (SuggestionLog, std::path::PathBuf) {
+        let folder = std::env::temp_dir()
+            .join(format!("harper-llm-worker-tests-{}", std::process::id()))
+            .join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        let log = SuggestionLog::start(folder.clone());
+        log.set_enabled(true);
+        (log, folder)
+    }
+
+    /// The JSON lines in the log files of `folder`, after the log wrote all queued events.
+    fn logged_lines(log: &SuggestionLog, folder: &std::path::Path) -> Vec<serde_json::Value> {
+        log.flush();
+        std::fs::read_dir(folder)
+            .map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .flat_map(|entry| {
+                        std::fs::read_to_string(entry.path())
+                            .unwrap()
+                            .lines()
+                            .map(|line| serde_json::from_str(line).unwrap())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Polls `folder` until `count` lines are logged (at most five seconds).
+    fn wait_for_lines(
+        log: &SuggestionLog,
+        folder: &std::path::Path,
+        count: usize,
+    ) -> Vec<serde_json::Value> {
+        let started = Instant::now();
+        loop {
+            let lines = logged_lines(log, folder);
+            if lines.len() >= count || started.elapsed() > Duration::from_secs(5) {
+                return lines;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_fixed_sentence_is_logged_as_llm_check_with_its_time() {
+        let text = "We goed home.";
+        let (endpoint, _) = mock_server("We went home.");
+        let mut settings = enabled_settings();
+        settings.check.endpoint = endpoint;
+        settings.check.timeout_ms = 5_000;
+        let (log, folder) = temp_log("fixed");
+        let worker = LlmWorker::new().with_log(log.clone());
+
+        worker.check_now(&settings, Dialect::American, vec![text.to_owned()]);
+
+        let lines = wait_for_lines(&log, &folder, 1);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["event"], "llm_check");
+        assert_eq!(lines[0]["sentence"], text);
+        assert_eq!(lines[0]["result"], "fixed");
+        assert_eq!(lines[0]["fixes"][0]["replacement"], "went");
+        assert_eq!(lines[0]["fixes"][0]["why"], "Past tense.");
+        assert!(lines[0]["duration_ms"].is_u64());
+    }
+
+    #[test]
+    fn a_failed_request_is_logged_as_failed() {
+        let text = "We goed home.";
+        // Nothing listens on port 9 (discard).
+        let settings = enabled_settings();
+        let (log, folder) = temp_log("failed");
+        let worker = LlmWorker::new().with_log(log.clone());
+
+        worker.check_now(&settings, Dialect::American, vec![text.to_owned()]);
+
+        let lines = wait_for_lines(&log, &folder, 1);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["result"], "failed");
+        assert!(!lines[0]["error"].as_str().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_disabled_log_gets_no_llm_check() {
+        let (endpoint, requests) = mock_server("We went home.");
+        let mut settings = enabled_settings();
+        settings.check.endpoint = endpoint;
+        settings.check.timeout_ms = 5_000;
+        let (log, folder) = temp_log("disabled");
+        log.set_enabled(false);
+        let worker = LlmWorker::new().with_log(log.clone());
+
+        worker.check_now(
+            &settings,
+            Dialect::American,
+            vec!["We goed home.".to_owned()],
+        );
+        let started = Instant::now();
+        while requests.load(Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert!(logged_lines(&log, &folder).is_empty());
+        assert!(!folder.exists());
     }
 
     #[test]
