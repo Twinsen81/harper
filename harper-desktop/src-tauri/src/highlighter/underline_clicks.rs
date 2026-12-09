@@ -25,6 +25,36 @@ pub fn takes_mouse(hit: HitTarget, passive_clicks: bool) -> bool {
     }
 }
 
+/// What a press that an overlay window received does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayPress {
+    Nothing,
+    /// Open the popup of this lint.
+    SelectLint(usize),
+    ClosePopup,
+}
+
+/// Gets what a press that an overlay window received does.
+///
+/// `hit` is the hit target at the cursor, and `closes_popup` tells whether a click there is
+/// outside the open popup and its bounds are known. A left press on a lint opens its popup: the
+/// lint took the mouse because the broker cannot observe clicks. With passive clicks the overlay
+/// takes the mouse only over the popup, but the hit-test changes only at an OS poll, so a press
+/// just after the cursor left the popup can still arrive here. The monitor does not see it, so
+/// such a press outside the popup closes it here.
+pub fn overlay_press(
+    hit: HitTarget,
+    left_button: bool,
+    passive_clicks: bool,
+    closes_popup: bool,
+) -> OverlayPress {
+    match hit {
+        HitTarget::Lint(index) if left_button => OverlayPress::SelectLint(index),
+        HitTarget::None if passive_clicks && closes_popup => OverlayPress::ClosePopup,
+        _ => OverlayPress::Nothing,
+    }
+}
+
 /// What the overlay shows at the position of a mouse event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PopupView {
@@ -419,6 +449,54 @@ mod tests {
         overlay.down(ON_UNDERLINE, 1);
         overlay.clicks.forget();
         assert_eq!(overlay.up(ON_UNDERLINE, 1), ClickEffect::Nothing);
+    }
+
+    #[test]
+    fn overlay_press_on_lint_opens_its_popup() {
+        for passive_clicks in [false, true] {
+            assert_eq!(
+                overlay_press(HitTarget::Lint(2), true, passive_clicks, false),
+                OverlayPress::SelectLint(2)
+            );
+        }
+        assert_eq!(
+            overlay_press(HitTarget::Lint(2), false, false, false),
+            OverlayPress::Nothing,
+            "only the left button selects"
+        );
+    }
+
+    #[test]
+    fn overlay_press_outside_popup_closes_it_with_passive_clicks() {
+        // The cursor left the popup, and the next poll has not turned off the hit-test yet.
+        for left_button in [true, false] {
+            assert_eq!(
+                overlay_press(HitTarget::None, left_button, true, true),
+                OverlayPress::ClosePopup
+            );
+        }
+    }
+
+    #[test]
+    fn overlay_press_outside_popup_without_passive_clicks_is_left_to_the_counter() {
+        assert_eq!(
+            overlay_press(HitTarget::None, true, false, true),
+            OverlayPress::Nothing
+        );
+    }
+
+    #[test]
+    fn overlay_press_on_popup_or_unknown_bounds_keeps_popup() {
+        assert_eq!(
+            overlay_press(HitTarget::Popup, true, true, false),
+            OverlayPress::Nothing
+        );
+        // Bounds are unknown between a geometry change and the next frame: the press may be on
+        // the popup.
+        assert_eq!(
+            overlay_press(HitTarget::None, true, true, false),
+            OverlayPress::Nothing
+        );
     }
 
     #[test]

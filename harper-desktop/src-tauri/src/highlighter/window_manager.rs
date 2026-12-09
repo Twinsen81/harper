@@ -17,7 +17,9 @@ use super::RefreshConfig;
 use super::ReportAction;
 use super::StartFixAll;
 use super::render_state::{HitTarget, RenderState};
-use super::underline_clicks::{ClickEffect, PopupView, UnderlineClicks, takes_mouse};
+use super::underline_clicks::{
+    ClickEffect, OverlayPress, PopupView, UnderlineClicks, overlay_press, takes_mouse,
+};
 use super::window::{OnScreenState, Window};
 use crate::os_broker::{LintText, MouseEvent, OsBroker};
 use crate::rect::ActionableLint;
@@ -626,16 +628,30 @@ impl WindowManagerApp {
 
     /// Opens or replaces the popup only when the actual click target is a lint, leaving popup clicks
     /// for egui controls such as the close button.
-    fn select_hit_lint(&mut self) {
+    ///
+    /// With passive clicks, a press that the overlay took outside the popup also closes the
+    /// popup. Hit-testing changes only at an OS poll, so the overlay can still take a click just
+    /// after the cursor left the popup, and the monitor does not see that click.
+    fn handle_overlay_press(&mut self, left_button: bool) {
         let Some(cursor_pos) = self.os_broker.cursor_position() else {
             return;
         };
 
-        let HitTarget::Lint(index) = self.render_state.hit_target_at_pos(cursor_pos) else {
-            return;
-        };
-
-        self.render_state.set_highlighted_lint(Some(index));
+        match overlay_press(
+            self.render_state.hit_target_at_pos(cursor_pos),
+            left_button,
+            self.passive_clicks,
+            self.render_state.click_closes_popup(cursor_pos),
+        ) {
+            OverlayPress::Nothing => return,
+            OverlayPress::SelectLint(index) => {
+                self.render_state.set_highlighted_lint(Some(index));
+            }
+            OverlayPress::ClosePopup => {
+                eprintln!("Popup closed by a click outside");
+                self.render_state.dismiss_popup();
+            }
+        }
         self.request_redraws();
     }
 }
@@ -770,14 +786,14 @@ impl ApplicationHandler for WindowManagerApp {
             return;
         }
 
-        let should_select_hit_lint = matches!(
-            &event,
+        let overlay_pressed = match &event {
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
-                button: MouseButton::Left,
+                button,
                 ..
-            }
-        );
+            } => Some(*button == MouseButton::Left),
+            _ => None,
+        };
         let should_render = matches!(&event, WindowEvent::RedrawRequested);
         let screen_rects = if should_render {
             self.windows.iter().map(Window::screen_rect).collect()
@@ -808,8 +824,11 @@ impl ApplicationHandler for WindowManagerApp {
             }
         }
 
-        if should_select_hit_lint && !self.overlays_hidden && !self.overlays_paused {
-            self.select_hit_lint();
+        if let Some(left_button) = overlay_pressed
+            && !self.overlays_hidden
+            && !self.overlays_paused
+        {
+            self.handle_overlay_press(left_button);
         }
 
         if matches!(&event, WindowEvent::CloseRequested) {
