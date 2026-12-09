@@ -4,7 +4,7 @@ use harper_core::{
 use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader, Stdin, Stdout},
-    time::timeout,
+    time::{Instant, timeout_at},
 };
 
 use super::error::ProtocolError;
@@ -12,10 +12,19 @@ use super::framing::write_message;
 use super::message::{Request, Response};
 use crate::config::LlmSettings;
 
+/// How long the client waits for the response to one request.
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Highlighter-side protocol endpoint for requesting state from the Tauri server over async I/O.
 pub struct Client<R, W> {
     reader: BufReader<R>,
     writer: W,
+    response_timeout: Duration,
+    /// The bytes of a response line that a timed-out read left. The next read continues it.
+    partial_line: Vec<u8>,
+    /// Requests whose wait timed out before their response arrived. The server answers the
+    /// requests in order, so the next response lines belong to them and are skipped.
+    late_responses: usize,
 }
 
 impl<R, W> Client<R, W>
@@ -27,7 +36,16 @@ where
         Self {
             reader: BufReader::new(reader),
             writer,
+            response_timeout: RESPONSE_TIMEOUT,
+            partial_line: Vec::new(),
+            late_responses: 0,
         }
+    }
+
+    /// Sets how long the client waits for the response to one request.
+    pub fn with_response_timeout(mut self, response_timeout: Duration) -> Self {
+        self.response_timeout = response_timeout;
+        self
     }
 
     pub async fn open_settings(&mut self) -> Result<(), ProtocolError> {
@@ -212,24 +230,43 @@ where
         }
     }
 
+    /// Sends `request` and waits for its response.
+    ///
+    /// A parent that does not answer in time is not an error that ends the highlighter: the
+    /// parent can be slow for some seconds, for example while the Mac wakes from sleep. The
+    /// request then fails with [`ProtocolError::Timeout`], and its response is skipped when it
+    /// arrives later, so that the next request gets its own response.
     async fn send_request(&mut self, request: Request) -> Result<Response, ProtocolError> {
         write_message(&mut self.writer, &request).await?;
 
-        let mut line = String::new();
-        let response = timeout(Duration::from_secs(5), self.reader.read_line(&mut line)).await;
-        let bytes_read = match response {
-            Ok(bytes_read) => bytes_read?,
-            Err(_) => {
-                eprintln!("parent process did not respond within 5 seconds; exiting highlighter");
-                std::process::exit(1);
+        let deadline = Instant::now() + self.response_timeout;
+        loop {
+            // `read_until` keeps the bytes it read when the timeout drops it.
+            let read = timeout_at(
+                deadline,
+                self.reader.read_until(b'\n', &mut self.partial_line),
+            )
+            .await;
+            let Ok(bytes_read) = read else {
+                self.late_responses += 1;
+                return Err(ProtocolError::Timeout);
+            };
+            if bytes_read? == 0 {
+                return Err(ProtocolError::UnexpectedEof);
             }
-        };
+            if !self.partial_line.ends_with(b"\n") {
+                // The stream ended inside a line.
+                return Err(ProtocolError::UnexpectedEof);
+            }
 
-        if bytes_read == 0 {
-            return Err(ProtocolError::UnexpectedEof);
+            let line = std::mem::take(&mut self.partial_line);
+            if self.late_responses > 0 {
+                self.late_responses -= 1;
+                continue;
+            }
+
+            return Ok(serde_json::from_slice(&line)?);
         }
-
-        Ok(serde_json::from_str(&line)?)
     }
 }
 

@@ -379,6 +379,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_response_is_skipped_after_a_timeout() {
+        let (client_request_writer, server_request_reader) = duplex(16_384);
+        let (server_response_writer, client_response_reader) = duplex(16_384);
+        let mut config = Config::new();
+        config.dialect = Dialect::British;
+        config.debounce_ms = 250;
+        let config = Arc::new(Mutex::new(config));
+        let mut client = Client::new(client_response_reader, client_request_writer)
+            .with_response_timeout(std::time::Duration::from_millis(50));
+        let mut server = Server::new(server_request_reader, server_response_writer, config);
+
+        // The server is slow: the client gives up before the response arrives.
+        assert!(matches!(
+            client.get_dialect().await,
+            Err(ProtocolError::Timeout)
+        ));
+        assert!(matches!(
+            server.receive_request().await.unwrap(),
+            Some(Request::GetDialect)
+        ));
+
+        // The late dialect response must not be read as the response to the next request.
+        let (debounce_ms, request) =
+            tokio::join!(client.get_debounce_ms(), server.receive_request());
+
+        assert_eq!(debounce_ms.unwrap(), 250);
+        assert!(matches!(request.unwrap(), Some(Request::GetDebounceMs)));
+    }
+
+    #[tokio::test]
+    async fn client_reports_eof_when_the_server_is_gone() {
+        let (client_request_writer, _server_request_reader) = duplex(16_384);
+        let mut client = Client::new(empty(), client_request_writer);
+
+        assert!(matches!(
+            client.get_dialect().await,
+            Err(ProtocolError::UnexpectedEof)
+        ));
+    }
+
+    #[tokio::test]
     async fn server_returns_none_on_eof() {
         let config = Arc::new(Mutex::new(Config::new()));
         let mut server = Server::new(empty(), sink(), config);

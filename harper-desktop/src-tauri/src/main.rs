@@ -573,6 +573,7 @@ pub fn run_highlighter(has_parent: bool) {
         }
     };
 
+    let mut refresh_timeouts_in_a_row = 0;
     let refresh_config = move || {
         if !has_parent {
             return;
@@ -583,6 +584,7 @@ pub fn run_highlighter(has_parent: bool) {
             &refresh_runtime,
         ) {
             Ok(config) => {
+                refresh_timeouts_in_a_row = 0;
                 // The ignored lints may have changed in the settings window.
                 refresh_llm_worker.borrow_mut().invalidate();
                 if apply_highlighter_config(
@@ -605,8 +607,15 @@ pub fn run_highlighter(has_parent: bool) {
                 );
             }
             Err(error) => {
+                refresh_timeouts_in_a_row = match error {
+                    ProtocolError::Timeout => refresh_timeouts_in_a_row + 1,
+                    _ => 0,
+                };
                 eprintln!("failed to refresh highlighter config: {error}");
-                std::process::exit(1);
+                if parent_is_gone(&error, refresh_timeouts_in_a_row) {
+                    eprintln!("the parent app is gone; exiting highlighter");
+                    std::process::exit(1);
+                }
             }
         }
     };
@@ -839,6 +848,25 @@ fn integration_callback(
             enabled,
         });
         enabled
+    }
+}
+
+/// How many config refreshes in a row can time out before the highlighter takes the parent app as
+/// hung and exits. With the 5 s response timeout and the 1 s refresh interval, this is about 36 s.
+const MAX_REFRESH_TIMEOUTS_IN_A_ROW: u32 = 6;
+
+/// Whether the highlighter must exit after a failed config refresh.
+///
+/// A closed or broken protocol stream means that the parent app is gone. A timeout only means
+/// that the parent is slow, for example while the Mac wakes from sleep or while the screen is
+/// locked, so the highlighter keeps running until too many refreshes in a row time out.
+fn parent_is_gone(error: &ProtocolError, timeouts_in_a_row: u32) -> bool {
+    match error {
+        ProtocolError::Timeout => timeouts_in_a_row >= MAX_REFRESH_TIMEOUTS_IN_A_ROW,
+        ProtocolError::Io(_)
+        | ProtocolError::Json(_)
+        | ProtocolError::UnexpectedEof
+        | ProtocolError::UnexpectedResponse { .. } => true,
     }
 }
 
@@ -1153,5 +1181,37 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(listener.accept().is_err());
+    }
+
+    #[test]
+    fn slow_parent_is_not_gone_after_one_timeout() {
+        assert!(!parent_is_gone(&ProtocolError::Timeout, 1));
+        assert!(!parent_is_gone(
+            &ProtocolError::Timeout,
+            MAX_REFRESH_TIMEOUTS_IN_A_ROW - 1
+        ));
+    }
+
+    #[test]
+    fn parent_is_gone_after_too_many_timeouts_in_a_row() {
+        assert!(parent_is_gone(
+            &ProtocolError::Timeout,
+            MAX_REFRESH_TIMEOUTS_IN_A_ROW
+        ));
+    }
+
+    #[test]
+    fn closed_or_broken_stream_means_the_parent_is_gone() {
+        assert!(parent_is_gone(&ProtocolError::UnexpectedEof, 0));
+        assert!(parent_is_gone(
+            &ProtocolError::Io(std::io::ErrorKind::BrokenPipe.into()),
+            0
+        ));
+        assert!(parent_is_gone(
+            &ProtocolError::UnexpectedResponse {
+                expected: "GetDialect"
+            },
+            0
+        ));
     }
 }
