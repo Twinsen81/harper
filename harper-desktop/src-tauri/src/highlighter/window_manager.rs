@@ -380,6 +380,37 @@ impl WindowManagerApp {
         (self.refresh_config)();
     }
 
+    /// Creates an overlay window for each monitor that has none.
+    ///
+    /// macOS can leave sleeping displays out of the monitor list, so a highlighter that starts
+    /// while the displays sleep (for example after an automatic restart) can start with no
+    /// windows. Calling this again after the displays wake gives them their windows.
+    fn create_missing_windows(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Error> {
+        let available = event_loop.available_monitors().collect::<Vec<_>>();
+        let covered = self
+            .windows
+            .iter()
+            .map(|window| window.monitor().clone())
+            .collect::<Vec<_>>();
+
+        for monitor in monitors_without_window(&available, &covered, !all_displays_asleep()) {
+            let window = pollster::block_on(Window::new(
+                event_loop,
+                monitor,
+                !self.overlays_hidden,
+                self.theme,
+            ))?;
+            window.set_cursor_hittest(self.cursor_hittest_enabled)?;
+            self.windows.push(window);
+            eprintln!(
+                "Created an overlay window for a monitor; {} windows now",
+                self.windows.len()
+            );
+        }
+
+        Ok(())
+    }
+
     /// Toggles native click-through behavior based on the cursor's current interactive Harper target,
     /// keeping editor clicks from being swallowed when the pointer is outside highlights and popups.
     fn update_cursor_hittest(&mut self, event_loop: &ActiveEventLoop) {
@@ -467,6 +498,12 @@ impl ApplicationHandler for WindowManagerApp {
             self.refresh_config();
             // `ThemeChanged` reports most appearance changes at once; this poll is the fallback.
             self.update_theme();
+            // A monitor that was connected, or that woke up, after the start needs a window.
+            if let Err(error) = self.create_missing_windows(event_loop) {
+                self.error = Some(error);
+                event_loop.exit();
+                return;
+            }
             self.last_config_poll = Instant::now();
         }
 
@@ -525,23 +562,10 @@ impl ApplicationHandler for WindowManagerApp {
             return;
         }
 
-        let monitors = event_loop.available_monitors().collect::<Vec<_>>();
         self.theme = system_theme();
-
-        for monitor in monitors {
-            match pollster::block_on(Window::new(
-                event_loop,
-                monitor,
-                !self.overlays_hidden,
-                self.theme,
-            )) {
-                Ok(window) => self.windows.push(window),
-                Err(error) => {
-                    self.error = Some(error);
-                    event_loop.exit();
-                    return;
-                }
-            }
+        if let Err(error) = self.create_missing_windows(event_loop) {
+            self.error = Some(error);
+            event_loop.exit();
         }
     }
 
@@ -632,6 +656,25 @@ impl ApplicationHandler for WindowManagerApp {
     }
 }
 
+/// The monitors in `available` that have no overlay window yet. While all displays sleep, no
+/// window is created: macOS can report an incomplete list then, and rendering while displays
+/// sleep can pile up Metal drawables (#3874).
+fn monitors_without_window<M: PartialEq + Clone>(
+    available: &[M],
+    covered: &[M],
+    displays_awake: bool,
+) -> Vec<M> {
+    if !displays_awake {
+        return Vec::new();
+    }
+
+    available
+        .iter()
+        .filter(|monitor| !covered.contains(monitor))
+        .cloned()
+        .collect()
+}
+
 /// Whether macOS reports no awake, drawable displays. Sleeping displays may disappear from the
 /// active list, so an empty list also pauses rendering. On query failure, leave rendering enabled
 /// rather than indefinitely hiding highlights.
@@ -668,6 +711,35 @@ fn system_theme() -> egui::Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_creates_a_window_for_each_monitor() {
+        assert_eq!(monitors_without_window(&[1, 2], &[], true), vec![1, 2]);
+    }
+
+    #[test]
+    fn monitor_that_appears_later_gets_a_window() {
+        // Started while the displays slept: no monitor, no window. After the wake both
+        // monitors are back, and an external monitor connected later is added too.
+        assert_eq!(
+            monitors_without_window::<u32>(&[], &[], true),
+            Vec::<u32>::new()
+        );
+        assert_eq!(monitors_without_window(&[1, 2], &[], true), vec![1, 2]);
+        assert_eq!(monitors_without_window(&[1, 2, 3], &[1, 2], true), vec![3]);
+    }
+
+    #[test]
+    fn covered_monitors_get_no_second_window() {
+        assert!(monitors_without_window(&[1, 2], &[2, 1], true).is_empty());
+        // A window stays when its monitor leaves the list for a while.
+        assert!(monitors_without_window(&[1], &[1, 2], true).is_empty());
+    }
+
+    #[test]
+    fn no_window_is_created_while_all_displays_sleep() {
+        assert!(monitors_without_window(&[1, 2], &[], false).is_empty());
+    }
 
     #[test]
     fn first_polled_value_is_only_a_baseline() {

@@ -28,6 +28,8 @@ pub struct Window {
     egui_state: egui_winit::State,
     painter: Painter,
     viewport_id: egui::ViewportId,
+    /// The monitor that the window was made for.
+    monitor: MonitorHandle,
 }
 
 /// Returns the monitor's position and size in the units that place a window exactly on it.
@@ -122,11 +124,17 @@ impl Window {
             egui_state,
             painter,
             viewport_id,
+            monitor,
         })
     }
 
     pub fn id(&self) -> WindowId {
         self.inner.id()
+    }
+
+    /// The monitor that the window was made for.
+    pub fn monitor(&self) -> &MonitorHandle {
+        &self.monitor
     }
 
     pub fn request_redraw(&self) {
