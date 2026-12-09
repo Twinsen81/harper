@@ -29,6 +29,15 @@ struct ServiceState {
     restarts: Restarts,
 }
 
+/// What the service does when it finds a worker whose highlighter exited by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterExit {
+    /// Plan an automatic restart.
+    PlanRestart,
+    /// Nothing: a start that the user asked for follows at once.
+    StartNow,
+}
+
 /// Wraps around a [`HighlighterWorker`] and turns it into a service that is easier to manage.
 /// We can start and stop it and simply provide a shared `Config` object that we can update whenever.
 /// The service will sync the changes to the underlying highlighter process.
@@ -64,7 +73,8 @@ impl HighlighterService {
     /// This is a start that the user asked for: it forgets earlier exits, so the service restarts
     /// the highlighter again after it gave up.
     pub fn start(&self) -> io::Result<bool> {
-        self.reap_finished_worker();
+        // The start follows at once, so an exited worker needs no restart plan.
+        self.reap_finished_worker(AfterExit::StartNow);
 
         let mut state = self.lock_state();
         state.restarts.reset();
@@ -122,7 +132,12 @@ impl HighlighterService {
     /// The tray menu uses this as its single action for the highlighter service. Returns whether the
     /// service is running after the toggle completes.
     pub fn toggle(&self) -> io::Result<bool> {
-        if self.is_running() {
+        let has_live_worker = self
+            .lock_state()
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished());
+        if has_live_worker {
             Ok(self.stop())
         } else {
             self.start()
@@ -131,14 +146,14 @@ impl HighlighterService {
 
     /// Reports whether a live worker is currently owned by the service.
     pub fn is_running(&self) -> bool {
-        self.reap_finished_worker();
+        self.reap_finished_worker(AfterExit::PlanRestart);
 
         self.lock_state().worker.is_some()
     }
 
     /// Starts the highlighter again when it exited by itself and its wait is over.
     pub fn restart_if_due(&self) {
-        self.reap_finished_worker();
+        self.reap_finished_worker(AfterExit::PlanRestart);
 
         let mut state = self.lock_state();
         if state.worker.is_some() || !state.restarts.take_due(Instant::now()) {
@@ -159,7 +174,7 @@ impl HighlighterService {
     ///
     /// The worker thread ends by itself only when the highlighter exits: a stop request takes the
     /// worker out of the state first.
-    fn reap_finished_worker(&self) {
+    fn reap_finished_worker(&self, after_exit: AfterExit) {
         let worker = {
             let mut state = self.lock_state();
             if state
@@ -167,7 +182,9 @@ impl HighlighterService {
                 .as_ref()
                 .is_some_and(HighlighterWorker::is_finished)
             {
-                self.plan_restart(&mut state);
+                if after_exit == AfterExit::PlanRestart {
+                    self.plan_restart(&mut state);
+                }
                 state.worker.take()
             } else {
                 None

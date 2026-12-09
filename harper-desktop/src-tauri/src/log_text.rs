@@ -28,9 +28,14 @@ pub fn without_quoted_text(message: &str) -> &str {
     message[..end].trim_end()
 }
 
-/// The log line for a panic: where it happened, and the start of its message without the text
-/// that the message can contain.
-pub fn panic_line(location: Option<(&str, u32)>, message: Option<&str>) -> String {
+/// The log line for a panic: the thread, where it happened, and the start of its message without
+/// the text that the message can contain.
+pub fn panic_line(
+    thread: Option<&str>,
+    location: Option<(&str, u32)>,
+    message: Option<&str>,
+) -> String {
+    let thread = thread.unwrap_or("an unnamed thread");
     let location = location.map_or_else(
         || "an unknown place".to_owned(),
         |(file, line)| format!("{file}:{line}"),
@@ -39,8 +44,8 @@ pub fn panic_line(location: Option<(&str, u32)>, message: Option<&str>) -> Strin
         .map(without_quoted_text)
         .filter(|message| !message.is_empty())
     {
-        Some(message) => format!("highlighter panicked at {location}: {message}"),
-        None => format!("highlighter panicked at {location}"),
+        Some(message) => format!("highlighter panicked in {thread} at {location}: {message}"),
+        None => format!("highlighter panicked in {thread} at {location}"),
     }
 }
 
@@ -51,7 +56,11 @@ pub fn install_panic_hook() {
         let location = info
             .location()
             .map(|location| (location.file(), location.line()));
-        eprintln!("{}", panic_line(location, info.payload_as_str()));
+        let thread = std::thread::current();
+        eprintln!(
+            "{}",
+            panic_line(thread.name(), location, info.payload_as_str())
+        );
     }));
 }
 
@@ -114,14 +123,15 @@ mod tests {
     fn panic_line_names_the_place_and_not_the_text() {
         assert_eq!(
             panic_line(
+                Some("main"),
                 Some(("src/highlighter/window.rs", 157)),
                 Some("called `Option::unwrap()` on a `None` value")
             ),
-            "highlighter panicked at src/highlighter/window.rs:157: called"
+            "highlighter panicked in main at src/highlighter/window.rs:157: called"
         );
         assert_eq!(
-            panic_line(None, None),
-            "highlighter panicked at an unknown place"
+            panic_line(None, None, None),
+            "highlighter panicked in an unnamed thread at an unknown place"
         );
     }
 }
