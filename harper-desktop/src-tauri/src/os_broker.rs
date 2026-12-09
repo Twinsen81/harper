@@ -25,6 +25,29 @@ pub struct TextObserver {
     pub observe: Box<dyn FnMut(&ObservedText)>,
 }
 
+/// The kind of a mouse event that went to another app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseEventKind {
+    LeftDown,
+    LeftDragged,
+    LeftUp,
+    /// A press of the right button or of another button.
+    OtherDown,
+}
+
+/// A mouse event that went to another app. The highlighter only observes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MouseEvent {
+    pub kind: MouseEventKind,
+    /// The position on the screen, in the coordinates of [`OsBroker::cursor_position`].
+    pub position: egui::Pos2,
+    /// 1 for a single click, 2 for the second press of a double-click, and so on. Only presses
+    /// and releases have a click count.
+    pub click_count: u32,
+    /// Whether the Control key was down, which makes a left click a context-menu click on macOS.
+    pub control_down: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum AccessibilityPermissionStatus {
     Granted,
@@ -80,6 +103,15 @@ pub trait OsBroker {
     /// Whether the Escape key is down now, also when another app has the keyboard focus.
     fn is_escape_key_down(&self) -> bool {
         false
+    }
+
+    /// Gets the mouse events that went to other apps since the last call, oldest first. The
+    /// broker only observes them, so the apps still get every click.
+    ///
+    /// `None` means the platform cannot observe these events. Then the overlay takes the clicks
+    /// on underlines itself.
+    fn take_mouse_events(&mut self) -> Option<Vec<MouseEvent>> {
+        None
     }
 
     /// Whether the OS currently requires the overlay to be hidden.

@@ -1,6 +1,7 @@
 mod error;
 mod fonts;
 mod render_state;
+mod underline_clicks;
 mod window;
 mod window_manager;
 

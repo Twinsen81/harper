@@ -374,6 +374,11 @@ impl RenderState {
         self.highlighted_lint.is_some()
     }
 
+    /// The index of the lint whose suggestion popup is open.
+    pub fn popup_lint(&self) -> Option<usize> {
+        self.highlighted_lint
+    }
+
     /// Whether a click at `pos` must close the popup: a popup is open, its drawn bounds are
     /// known, and the click is outside the popup and outside every lint.
     ///

@@ -17,8 +17,11 @@ use super::RefreshConfig;
 use super::ReportAction;
 use super::StartFixAll;
 use super::render_state::{HitTarget, RenderState};
+use super::underline_clicks::{
+    ClickEffect, OverlayPress, PopupView, UnderlineClicks, overlay_press, takes_mouse,
+};
 use super::window::{OnScreenState, Window};
-use crate::os_broker::{LintText, OsBroker};
+use crate::os_broker::{LintText, MouseEvent, OsBroker};
 use crate::rect::ActionableLint;
 
 const OS_POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -291,6 +294,10 @@ struct WindowManagerApp {
     cursor_hittest_enabled: bool,
     /// Clicks and Escape presses outside the popup, which close it.
     outside_input: OutsideInput,
+    /// Clicks on underlines that went to the app, which open the popup.
+    underline_clicks: UnderlineClicks,
+    /// Whether the OS broker reports the mouse events of other apps. Updated at each OS poll.
+    passive_clicks: bool,
     occluded_windows: HashSet<WindowId>,
     /// Windows that macOS ordered out or left on another Space, which are ordered front again.
     hidden_windows: HiddenWindows,
@@ -329,6 +336,8 @@ impl WindowManagerApp {
             hovered_lint: None,
             cursor_hittest_enabled: false,
             outside_input: OutsideInput::new(),
+            underline_clicks: UnderlineClicks::new(),
+            passive_clicks: false,
             occluded_windows: HashSet::new(),
             hidden_windows: HiddenWindows::default(),
             overlays_paused: false,
@@ -524,6 +533,7 @@ impl WindowManagerApp {
 
     /// Toggles native click-through behavior based on the cursor's current interactive Harper target,
     /// keeping editor clicks from being swallowed when the pointer is outside highlights and popups.
+    /// With passive clicks only the popup takes the mouse, so clicks on underlines reach the app.
     fn update_cursor_hittest(&mut self, event_loop: &ActiveEventLoop) {
         let Some(cursor_pos) = self.os_broker.cursor_position() else {
             return;
@@ -536,7 +546,7 @@ impl WindowManagerApp {
             HitTarget::Popup | HitTarget::None => None,
         };
 
-        let should_enable_hittest = !matches!(hit_target, HitTarget::None);
+        let should_enable_hittest = takes_mouse(hit_target, self.passive_clicks);
 
         if self.cursor_hittest_enabled == should_enable_hittest {
             return;
@@ -553,17 +563,35 @@ impl WindowManagerApp {
         self.cursor_hittest_enabled = should_enable_hittest;
     }
 
-    /// Closes the popup after a click outside it or when Escape goes down.
+    /// Closes the popup after a click outside it or when Escape goes down. With passive clicks,
+    /// also opens the popup of an underline after a single click on it.
     ///
-    /// Outside the popup and the lints the overlay is click-through, so the click goes to the app
-    /// under it and the window gets no event. The broker reports the click passively instead.
-    /// Clicks on the popup and on lints are left to egui and `select_hit_lint`.
+    /// Outside the popup, and with passive clicks also over the lints, the overlay is
+    /// click-through, so the click goes to the app under it and the window gets no event. The
+    /// broker reports the click passively instead. Clicks on the popup are left to egui, and
+    /// without passive clicks the clicks on lints are left to `select_hit_lint`.
     ///
     /// Call it at every OS poll, also while the overlays are paused, so that a pause clears the
     /// baselines.
     fn close_popup_on_outside_input(&mut self) {
+        // Also while paused, so that old events do not wait in the queue.
+        let mouse_events = self.os_broker.take_mouse_events();
+        self.passive_clicks = mouse_events.is_some();
+        if self.overlays_paused {
+            self.underline_clicks.forget();
+        } else {
+            for event in mouse_events.into_iter().flatten() {
+                self.handle_mouse_event(event);
+            }
+        }
+
         let sample = (!self.overlays_paused).then(|| InputSample {
-            mouse_down_count: self.os_broker.mouse_down_count(),
+            // The observed events already close the popup on a click, with the exact position.
+            mouse_down_count: if self.passive_clicks {
+                None
+            } else {
+                self.os_broker.mouse_down_count()
+            },
             escape_down: self.os_broker.is_escape_key_down(),
             cursor: self.os_broker.cursor_position(),
         });
@@ -580,18 +608,50 @@ impl WindowManagerApp {
         }
     }
 
+    /// Applies one mouse event that went to another app: a press closes the popup, and a single
+    /// click on an underline opens its popup.
+    fn handle_mouse_event(&mut self, event: MouseEvent) {
+        let view = PopupView {
+            hit: self.render_state.hit_target_at_pos(event.position),
+            popup_lint: self.render_state.popup_lint(),
+        };
+        match self.underline_clicks.handle(event, view) {
+            ClickEffect::Nothing => return,
+            ClickEffect::ClosePopup => {
+                eprintln!("Popup closed by a click outside");
+                self.render_state.dismiss_popup();
+            }
+            ClickEffect::OpenPopup(index) => self.render_state.set_highlighted_lint(Some(index)),
+        }
+        self.request_redraws();
+    }
+
     /// Opens or replaces the popup only when the actual click target is a lint, leaving popup clicks
     /// for egui controls such as the close button.
-    fn select_hit_lint(&mut self) {
+    ///
+    /// With passive clicks, a press that the overlay took outside the popup also closes the
+    /// popup. Hit-testing changes only at an OS poll, so the overlay can still take a click just
+    /// after the cursor left the popup, and the monitor does not see that click.
+    fn handle_overlay_press(&mut self, left_button: bool) {
         let Some(cursor_pos) = self.os_broker.cursor_position() else {
             return;
         };
 
-        let HitTarget::Lint(index) = self.render_state.hit_target_at_pos(cursor_pos) else {
-            return;
-        };
-
-        self.render_state.set_highlighted_lint(Some(index));
+        match overlay_press(
+            self.render_state.hit_target_at_pos(cursor_pos),
+            left_button,
+            self.passive_clicks,
+            self.render_state.click_closes_popup(cursor_pos),
+        ) {
+            OverlayPress::Nothing => return,
+            OverlayPress::SelectLint(index) => {
+                self.render_state.set_highlighted_lint(Some(index));
+            }
+            OverlayPress::ClosePopup => {
+                eprintln!("Popup closed by a click outside");
+                self.render_state.dismiss_popup();
+            }
+        }
         self.request_redraws();
     }
 }
@@ -726,14 +786,14 @@ impl ApplicationHandler for WindowManagerApp {
             return;
         }
 
-        let should_select_hit_lint = matches!(
-            &event,
+        let overlay_pressed = match &event {
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
-                button: MouseButton::Left,
+                button,
                 ..
-            }
-        );
+            } => Some(*button == MouseButton::Left),
+            _ => None,
+        };
         let should_render = matches!(&event, WindowEvent::RedrawRequested);
         let screen_rects = if should_render {
             self.windows.iter().map(Window::screen_rect).collect()
@@ -764,8 +824,11 @@ impl ApplicationHandler for WindowManagerApp {
             }
         }
 
-        if should_select_hit_lint && !self.overlays_hidden && !self.overlays_paused {
-            self.select_hit_lint();
+        if let Some(left_button) = overlay_pressed
+            && !self.overlays_hidden
+            && !self.overlays_paused
+        {
+            self.handle_overlay_press(left_button);
         }
 
         if matches!(&event, WindowEvent::CloseRequested) {
