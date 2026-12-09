@@ -137,6 +137,18 @@ impl Window {
         &self.monitor
     }
 
+    /// The monitor that the window is on now, if winit knows it.
+    pub fn current_monitor(&self) -> Option<MonitorHandle> {
+        self.inner.current_monitor()
+    }
+
+    /// Moves and sizes the window to cover the monitor it was made for again.
+    pub fn move_to_monitor(&self) {
+        let (position, size) = monitor_bounds(&self.monitor);
+        self.inner.set_outer_position(position);
+        let _ = self.inner.request_inner_size(size);
+    }
+
     pub fn request_redraw(&self) {
         self.inner.request_redraw();
     }
