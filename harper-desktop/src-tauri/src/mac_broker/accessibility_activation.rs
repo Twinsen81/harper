@@ -1,6 +1,5 @@
 use accessibility::attribute::AXUIElementAttributes;
 use accessibility::ui_element::AXUIElement;
-use accessibility::{TreeVisitor, TreeWalker, TreeWalkerFlow};
 use accessibility_sys::{
     AXUIElementCopyAttributeValue, AXUIElementSetAttributeValue, error_string,
     kAXErrorAttributeUnsupported, kAXErrorNoValue, kAXErrorNotImplemented, kAXErrorSuccess, pid_t,
@@ -18,6 +17,7 @@ use super::accessibility_text::{
     cf_type_to_string, element_rect_for_text_range_with_fallback, is_supported_text_element,
     probe_element_rect_for_text_range,
 };
+use super::ax_walk::{WalkFlow, walk_ax_tree};
 
 pub const ACCESSIBILITY_ACTIVATION_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 pub const ACCESSIBILITY_ACTIVATION_VERIFICATION_RETRY_INTERVAL: Duration =
@@ -190,10 +190,9 @@ fn set_boolean_attribute(element: &AXUIElement, name: &str, value: bool) -> Resu
 
 /// Walks an app accessibility tree to determine whether activation exposes usable text bounds.
 pub fn verify_accessibility_activation(app: &AXUIElement) -> AccessibilityActivationVerification {
-    let walker = TreeWalker::new();
     let probe = AccessibilityActivationProbe::new();
 
-    walker.walk(app, &probe);
+    walk_ax_tree(app, "activation check", |element| probe.visit(element));
 
     probe.result()
 }
@@ -225,9 +224,9 @@ impl AccessibilityActivationProbe {
     }
 }
 
-impl TreeVisitor for AccessibilityActivationProbe {
+impl AccessibilityActivationProbe {
     /// Checks each AX element for supported text and usable range bounds.
-    fn enter_element(&self, element: &AXUIElement) -> TreeWalkerFlow {
+    fn visit(&self, element: &AXUIElement) -> WalkFlow {
         if let Ok(value) = element.value()
             && is_supported_text_element(element)
         {
@@ -243,14 +242,12 @@ impl TreeVisitor for AccessibilityActivationProbe {
 
             if bounds_usable {
                 self.found_text_range_bounds.set(true);
-                return TreeWalkerFlow::Exit;
+                return WalkFlow::Exit;
             }
         }
 
-        TreeWalkerFlow::Continue
+        WalkFlow::Continue
     }
-
-    fn exit_element(&self, _element: &AXUIElement) {}
 }
 
 #[cfg(test)]

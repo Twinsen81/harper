@@ -4,6 +4,7 @@ mod accessibility_text;
 mod app_catalog;
 mod app_icons;
 mod appearance;
+mod ax_walk;
 mod core_foundation_utilities;
 mod field_ids;
 mod focused_target;
@@ -14,7 +15,6 @@ mod shown_target;
 mod text_handler;
 mod window_stability;
 
-use accessibility::TreeWalker;
 use accessibility::ui_element::AXUIElement;
 use accessibility_sys::{
     AXIsProcessTrusted, AXIsProcessTrustedWithOptions, kAXFocusedUIElementAttribute,
@@ -367,7 +367,6 @@ impl MacBroker {
             return (Some(target), Some(Vec::new()));
         };
 
-        let walker = TreeWalker::new();
         let collector = RectCollector::new(
             lint_text,
             pid,
@@ -376,7 +375,9 @@ impl MacBroker {
             self.text_observation.as_deref_mut(),
         );
 
-        walker.walk(&focused, &collector);
+        ax_walk::walk_ax_tree(&focused, "focused element", |element| {
+            collector.visit(element)
+        });
 
         (Some(target), collector.unwrap_rects())
     }
