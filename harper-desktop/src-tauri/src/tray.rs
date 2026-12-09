@@ -53,7 +53,12 @@ pub fn set_up_tray_menu(app: &AppHandle) -> tauri::Result<()> {
                         .inspect_err(|err| error!("Could not open the settings window: {err}"));
                 }
                 "report-issue" => open_issue_report(app),
-                "quit" => app.exit(0),
+                "quit" => {
+                    // Stop first, so that the supervision loop cannot start a new highlighter
+                    // while the app exits.
+                    app.state::<HighlighterService>().stop();
+                    app.exit(0);
+                }
                 _ => error!("Encountered unexpected event: `{event_id}`"),
             };
         })

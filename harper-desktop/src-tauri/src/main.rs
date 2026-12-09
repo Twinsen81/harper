@@ -231,6 +231,7 @@ pub fn run_tauri() {
                     .inspect_err(|err| error!("Unable to start highlighter: {err}"));
             }
             app.manage(highlighter_service);
+            highlighter_service::start_supervision(app.handle().clone());
 
             set_up_tray_menu(app.handle())?;
             warm_app_search_cache(app.handle().clone());

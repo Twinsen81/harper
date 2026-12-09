@@ -238,6 +238,13 @@ check settings. The login item (`~/Library/LaunchAgents/Harper.plist`) starts
 - **Highlights do not appear in any app.** The Accessibility permission is missing, or it
   belongs to an older ad-hoc build. Remove Harper from the list in System Settings and add it
   again.
+- **Highlights stop, for example after sleep or a screen lock.** Read the highlighter log,
+  `~/Library/Logs/Harper/highlighter.log` (also in Console.app under "Log Reports"). It
+  shows when the highlighter started, how it ended (exit status, or the place of a panic)
+  and each automatic restart. Harper starts a highlighter that exits by itself again after
+  1, 2 and 5 seconds. After the fourth exit in one minute it stops trying; then click
+  "Toggle Service" in the menu bar menu. The log holds no text that you type. It is at most
+  1 MB; the older part moves to `highlighter.log.1`.
 - **The build fails.** Run `scripts/install-llm-harper.sh --build-only` and read the first error.
 
 ## For AI agents: setting this up for a user

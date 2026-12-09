@@ -1,25 +1,47 @@
 mod highlighter_process;
 mod highlighter_worker;
+mod log_file;
+mod restart_policy;
 
 use crate::config::Config;
 use highlighter_worker::HighlighterWorker;
+use log_file::LogFile;
+use restart_policy::{ExitDecision, Restarts};
 use std::{
     io,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc, Mutex as StdMutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
+use tauri::Manager as _;
 use tokio::sync::Mutex;
+
+/// How often the supervision loop looks for a highlighter that exited by itself.
+const SUPERVISION_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The worker and the restart state. One lock guards both, so that a stop request and the
+/// discovery of an exit cannot interleave: a stop always cancels the restart.
+#[derive(Default)]
+struct ServiceState {
+    worker: Option<HighlighterWorker>,
+    restarts: Restarts,
+}
 
 /// Wraps around a [`HighlighterWorker`] and turns it into a service that is easier to manage.
 /// We can start and stop it and simply provide a shared `Config` object that we can update whenever.
 /// The service will sync the changes to the underlying highlighter process.
+///
+/// A highlighter that exits by itself is started again after a short wait (see
+/// [`restart_policy`]) when [`HighlighterService::restart_if_due`] runs, which
+/// [`start_supervision`] does in a loop.
 pub struct HighlighterService {
     config: Arc<Mutex<Config>>,
     app: tauri::AppHandle,
-    worker: StdMutex<Option<HighlighterWorker>>,
+    state: StdMutex<ServiceState>,
     restarting: AtomicBool,
+    log: Option<Arc<LogFile>>,
 }
 
 impl HighlighterService {
@@ -30,29 +52,38 @@ impl HighlighterService {
         Self {
             config,
             app,
-            worker: StdMutex::new(None),
+            state: StdMutex::new(ServiceState::default()),
             restarting: AtomicBool::new(false),
+            log: LogFile::system_path()
+                .map(|path| Arc::new(LogFile::new(path, log_file::MAX_BYTES))),
         }
     }
 
     /// Starts the highlighter worker if it is not already running.
+    ///
+    /// This is a start that the user asked for: it forgets earlier exits, so the service restarts
+    /// the highlighter again after it gave up.
     pub fn start(&self) -> io::Result<bool> {
         self.reap_finished_worker();
 
-        let mut worker = self
-            .worker
-            .lock()
-            .expect("highlighter service lock poisoned");
+        let mut state = self.lock_state();
+        state.restarts.reset();
+        self.spawn_worker(&mut state)
+    }
+
+    /// Starts the worker unless one runs or the app restarts.
+    fn spawn_worker(&self, state: &mut ServiceState) -> io::Result<bool> {
         if self.restarting.load(Ordering::SeqCst) {
             return Ok(false);
         }
-        if worker.is_some() {
+        if state.worker.is_some() {
             return Ok(true);
         }
 
-        *worker = Some(HighlighterWorker::spawn(
+        state.worker = Some(HighlighterWorker::spawn(
             self.config.clone(),
             self.app.clone(),
+            self.log.clone(),
         )?);
 
         Ok(true)
@@ -70,14 +101,16 @@ impl HighlighterService {
         )
     }
 
-    /// Stops the highlighter worker if one is running.
+    /// Stops the highlighter worker if one is running. A stop is never followed by an automatic
+    /// restart.
     pub fn stop(&self) -> bool {
-        let mut worker = self
-            .worker
-            .lock()
-            .expect("highlighter service lock poisoned");
+        let worker = {
+            let mut state = self.lock_state();
+            state.restarts.reset();
+            state.worker.take()
+        };
 
-        if let Some(mut worker) = worker.take() {
+        if let Some(mut worker) = worker {
             worker.stop();
         }
 
@@ -100,21 +133,42 @@ impl HighlighterService {
     pub fn is_running(&self) -> bool {
         self.reap_finished_worker();
 
-        self.worker
-            .lock()
-            .expect("highlighter service lock poisoned")
-            .is_some()
+        self.lock_state().worker.is_some()
     }
 
-    /// Joins and removes a worker whose thread has already exited.
+    /// Starts the highlighter again when it exited by itself and its wait is over.
+    pub fn restart_if_due(&self) {
+        self.reap_finished_worker();
+
+        let mut state = self.lock_state();
+        if state.worker.is_some() || !state.restarts.take_due(Instant::now()) {
+            return;
+        }
+
+        self.write_log("restarting the highlighter");
+        match self.spawn_worker(&mut state) {
+            Ok(_) => {}
+            Err(error) => {
+                self.write_log(&format!("cannot restart the highlighter: {error}"));
+                self.plan_restart(&mut state);
+            }
+        }
+    }
+
+    /// Joins and removes a worker whose thread has already exited, and plans its restart.
+    ///
+    /// The worker thread ends by itself only when the highlighter exits: a stop request takes the
+    /// worker out of the state first.
     fn reap_finished_worker(&self) {
         let worker = {
-            let mut worker = self
+            let mut state = self.lock_state();
+            if state
                 .worker
-                .lock()
-                .expect("highlighter service lock poisoned");
-            if worker.as_ref().is_some_and(HighlighterWorker::is_finished) {
-                worker.take()
+                .as_ref()
+                .is_some_and(HighlighterWorker::is_finished)
+            {
+                self.plan_restart(&mut state);
+                state.worker.take()
             } else {
                 None
             }
@@ -124,18 +178,58 @@ impl HighlighterService {
             worker.stop();
         }
     }
+
+    /// Records an exit that nobody asked for and writes the decision to the log.
+    fn plan_restart(&self, state: &mut ServiceState) {
+        let line = match state.restarts.exited(Instant::now()) {
+            ExitDecision::Restart { delay, attempt } => format!(
+                "restart {attempt} of {} in {} ms",
+                restart_policy::RESTART_DELAYS.len(),
+                delay.as_millis()
+            ),
+            ExitDecision::GiveUp { exits } => format!(
+                "the highlighter exited {exits} times in {} s; no further restart until \"Toggle Service\"",
+                restart_policy::EXIT_WINDOW.as_secs()
+            ),
+        };
+        self.write_log(&line);
+    }
+
+    fn write_log(&self, line: &str) {
+        match &self.log {
+            Some(log) => log.write_line(line),
+            None => eprintln!("{line}"),
+        }
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, ServiceState> {
+        self.state
+            .lock()
+            .expect("highlighter service lock poisoned")
+    }
 }
 
 impl Drop for HighlighterService {
     /// Stops the worker when the Tauri-managed service is dropped.
     fn drop(&mut self) {
-        let worker = self
-            .worker
+        let state = self
+            .state
             .get_mut()
             .expect("highlighter service lock poisoned");
 
-        if let Some(mut worker) = worker.take() {
+        if let Some(mut worker) = state.worker.take() {
             worker.stop();
         }
     }
+}
+
+/// Starts the loop that restarts a highlighter that exited by itself. The loop lives as long as
+/// the app; it finds the service in the app state.
+pub fn start_supervision(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(SUPERVISION_INTERVAL).await;
+            app.state::<HighlighterService>().restart_if_due();
+        }
+    });
 }
