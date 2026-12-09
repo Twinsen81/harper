@@ -17,7 +17,7 @@ use super::RefreshConfig;
 use super::ReportAction;
 use super::StartFixAll;
 use super::render_state::{HitTarget, RenderState};
-use super::window::Window;
+use super::window::{OnScreenState, Window};
 use crate::os_broker::{LintText, OsBroker};
 use crate::rect::ActionableLint;
 
@@ -240,6 +240,44 @@ impl OutsideInput {
     }
 }
 
+/// Whether an overlay window that must be shown is hidden by macOS and must be ordered front
+/// again: it was ordered out, it is on a Space that is not on screen, or WindowServer keeps it off
+/// screen while AppKit reports it as shown.
+fn must_order_front(must_show: bool, state: OnScreenState) -> bool {
+    must_show && !(state.ordered_in && state.on_active_space && state.window_server_on_screen)
+}
+
+/// What to do with an overlay window after a check of its on-screen state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reshow {
+    Nothing,
+    /// Order the window front again. `log` is true only for the first check that finds the
+    /// window hidden, so a window that stays hidden does not write a log line every second.
+    OrderFront {
+        log: bool,
+    },
+}
+
+/// The overlay windows that a check found hidden by macOS, and not yet on screen again.
+#[derive(Default)]
+struct HiddenWindows {
+    reported: HashSet<WindowId>,
+}
+
+impl HiddenWindows {
+    /// Stores the result of one check of `window` and tells what to do with it.
+    fn check(&mut self, window: WindowId, must_show: bool, state: OnScreenState) -> Reshow {
+        if must_order_front(must_show, state) {
+            Reshow::OrderFront {
+                log: self.reported.insert(window),
+            }
+        } else {
+            self.reported.remove(&window);
+            Reshow::Nothing
+        }
+    }
+}
+
 struct WindowManagerApp {
     windows: Vec<Window>,
     render_state: RenderState,
@@ -254,6 +292,8 @@ struct WindowManagerApp {
     /// Clicks and Escape presses outside the popup, which close it.
     outside_input: OutsideInput,
     occluded_windows: HashSet<WindowId>,
+    /// Windows that macOS ordered out or left on another Space, which are ordered front again.
+    hidden_windows: HiddenWindows,
     overlays_paused: bool,
     overlays_hidden: bool,
     /// The system appearance that the windows draw with, read on the event-loop thread.
@@ -290,6 +330,7 @@ impl WindowManagerApp {
             cursor_hittest_enabled: false,
             outside_input: OutsideInput::new(),
             occluded_windows: HashSet::new(),
+            hidden_windows: HiddenWindows::default(),
             overlays_paused: false,
             overlays_hidden: false,
             theme: egui::Theme::Light,
@@ -378,6 +419,38 @@ impl WindowManagerApp {
 
     fn refresh_config(&mut self) {
         (self.refresh_config)();
+    }
+
+    /// Orders front again each overlay window that must be shown but that macOS ordered out, left
+    /// on another Space or keeps off screen, for example after the displays slept. Otherwise only a change of
+    /// the highlighter's own hidden state shows the windows, so such a window would stay hidden
+    /// until a restart.
+    ///
+    /// Nothing is shown while the overlays are hidden or all displays sleep. The occlusion events
+    /// that follow the reorder let the window draw again.
+    fn reshow_hidden_windows(&mut self) {
+        let must_show = !self.overlays_hidden && !all_displays_asleep();
+        for window in &self.windows {
+            let state = window.on_screen_state();
+            let Reshow::OrderFront { log } =
+                self.hidden_windows.check(window.id(), must_show, state)
+            else {
+                continue;
+            };
+            if log {
+                eprintln!(
+                    "Ordering the overlay window of monitor {} front again: macOS hid it (ordered in: {}, on the active Space: {}, on screen in WindowServer: {})",
+                    window
+                        .monitor()
+                        .name()
+                        .unwrap_or_else(|| "without a name".to_string()),
+                    state.ordered_in,
+                    state.on_active_space,
+                    state.window_server_on_screen
+                );
+            }
+            window.set_visible(true);
+        }
     }
 
     /// Matches the overlay windows to the monitors: creates a window for each monitor that has
@@ -541,6 +614,7 @@ impl ApplicationHandler for WindowManagerApp {
             for error in self.sync_windows_with_monitors(event_loop) {
                 eprintln!("Cannot create an overlay window, trying again later: {error}");
             }
+            self.reshow_hidden_windows();
             self.last_config_poll = Instant::now();
         }
 
@@ -563,6 +637,8 @@ impl ApplicationHandler for WindowManagerApp {
                 }
                 self.update_cursor_hittest(event_loop);
                 if was_paused {
+                    // The pause ends when the displays wake: do not wait for the config poll.
+                    self.reshow_hidden_windows();
                     self.request_redraws();
                 }
                 OS_POLL_INTERVAL
@@ -799,6 +875,150 @@ mod tests {
         assert!(!start_failed(1, 1));
         // Displays asleep at start: no monitor, no error. The poll makes the windows later.
         assert!(!start_failed(0, 0));
+    }
+
+    const SHOWN: OnScreenState = OnScreenState {
+        ordered_in: true,
+        on_active_space: true,
+        window_server_on_screen: true,
+    };
+    const ORDERED_OUT: OnScreenState = OnScreenState {
+        ordered_in: false,
+        on_active_space: true,
+        window_server_on_screen: false,
+    };
+    const OTHER_SPACE: OnScreenState = OnScreenState {
+        ordered_in: true,
+        on_active_space: false,
+        window_server_on_screen: false,
+    };
+    /// AppKit reports the window as shown, but WindowServer keeps it off screen.
+    const OFF_SCREEN_IN_WINDOW_SERVER: OnScreenState = OnScreenState {
+        ordered_in: true,
+        on_active_space: true,
+        window_server_on_screen: false,
+    };
+
+    #[test]
+    fn hidden_window_is_ordered_front_when_it_must_show() {
+        assert!(must_order_front(true, ORDERED_OUT));
+        assert!(must_order_front(true, OTHER_SPACE));
+        assert!(must_order_front(
+            true,
+            OnScreenState {
+                ordered_in: false,
+                on_active_space: false,
+                window_server_on_screen: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn window_that_window_server_keeps_off_screen_is_ordered_front() {
+        assert!(must_order_front(true, OFF_SCREEN_IN_WINDOW_SERVER));
+        assert!(!must_order_front(false, OFF_SCREEN_IN_WINDOW_SERVER));
+    }
+
+    #[test]
+    fn window_server_state_alone_does_not_hide_an_ordered_out_window() {
+        // An ordered-out window that WindowServer still reports for a moment is hidden too.
+        assert!(must_order_front(
+            true,
+            OnScreenState {
+                ordered_in: false,
+                on_active_space: true,
+                window_server_on_screen: true,
+            }
+        ));
+    }
+
+    #[test]
+    fn shown_window_is_left_alone() {
+        assert!(!must_order_front(true, SHOWN));
+    }
+
+    #[test]
+    fn window_that_must_stay_hidden_is_left_alone() {
+        // The highlighter hid the overlays itself, or all displays sleep.
+        assert!(!must_order_front(false, ORDERED_OUT));
+        assert!(!must_order_front(false, OTHER_SPACE));
+        assert!(!must_order_front(false, SHOWN));
+    }
+
+    #[test]
+    fn window_server_off_screen_window_is_logged_once() {
+        let mut hidden = HiddenWindows::default();
+        let window = WindowId::from(1);
+        assert_eq!(
+            hidden.check(window, true, OFF_SCREEN_IN_WINDOW_SERVER),
+            Reshow::OrderFront { log: true }
+        );
+        assert_eq!(
+            hidden.check(window, true, OFF_SCREEN_IN_WINDOW_SERVER),
+            Reshow::OrderFront { log: false }
+        );
+        assert_eq!(hidden.check(window, true, SHOWN), Reshow::Nothing);
+    }
+
+    #[test]
+    fn window_that_stays_hidden_is_logged_once() {
+        let mut hidden = HiddenWindows::default();
+        let window = WindowId::from(1);
+        assert_eq!(
+            hidden.check(window, true, ORDERED_OUT),
+            Reshow::OrderFront { log: true }
+        );
+        // The reorder did not help yet: try again each second, but without a new log line.
+        assert_eq!(
+            hidden.check(window, true, ORDERED_OUT),
+            Reshow::OrderFront { log: false }
+        );
+        assert_eq!(
+            hidden.check(window, true, OTHER_SPACE),
+            Reshow::OrderFront { log: false }
+        );
+    }
+
+    #[test]
+    fn window_hidden_again_after_it_showed_is_logged_again() {
+        let mut hidden = HiddenWindows::default();
+        let window = WindowId::from(1);
+        hidden.check(window, true, ORDERED_OUT);
+        assert_eq!(hidden.check(window, true, SHOWN), Reshow::Nothing);
+        assert_eq!(
+            hidden.check(window, true, ORDERED_OUT),
+            Reshow::OrderFront { log: true }
+        );
+    }
+
+    #[test]
+    fn each_window_is_logged_separately() {
+        let mut hidden = HiddenWindows::default();
+        let built_in = WindowId::from(1);
+        let external = WindowId::from(2);
+        assert_eq!(hidden.check(built_in, true, SHOWN), Reshow::Nothing);
+        assert_eq!(
+            hidden.check(external, true, ORDERED_OUT),
+            Reshow::OrderFront { log: true }
+        );
+        assert_eq!(
+            hidden.check(built_in, true, ORDERED_OUT),
+            Reshow::OrderFront { log: true }
+        );
+    }
+
+    #[test]
+    fn hidden_overlays_reset_the_log_state() {
+        let mut hidden = HiddenWindows::default();
+        let window = WindowId::from(1);
+        hidden.check(window, true, ORDERED_OUT);
+        // The highlighter hides the overlays itself: nothing to do, and the next hide by macOS
+        // after they show again gets its own log line.
+        assert_eq!(hidden.check(window, false, ORDERED_OUT), Reshow::Nothing);
+        assert_eq!(
+            hidden.check(window, true, ORDERED_OUT),
+            Reshow::OrderFront { log: true }
+        );
     }
 
     #[test]

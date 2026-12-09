@@ -14,6 +14,64 @@ use winit::window::{Window as WinitWindow, WindowButtons, WindowId, WindowLevel}
 use super::Error;
 use super::render_state::RenderState;
 
+/// What macOS reports about whether an overlay window is shown.
+///
+/// The occlusion state is not part of it: a window that is covered, or that is on a sleeping
+/// display, is still ordered in, and ordering it front again does not change that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnScreenState {
+    /// False after the window was ordered out.
+    pub ordered_in: bool,
+    /// False when the window is on a Space that is not on screen now.
+    pub on_active_space: bool,
+    /// False when WindowServer keeps the window off screen (`kCGWindowIsOnscreen`), also when
+    /// AppKit reports it as ordered in and on the active Space. True when WindowServer does not
+    /// report the window: it leaves out some ordered-out windows, and `ordered_in` covers them.
+    pub window_server_on_screen: bool,
+}
+
+/// Whether WindowServer has the window with this number on screen (`kCGWindowIsOnscreen`).
+///
+/// It asks for this one window only. `None` when WindowServer does not report the window.
+#[cfg(target_os = "macos")]
+fn window_server_on_screen(window_number: u32) -> Option<bool> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    use core_graphics::window::{
+        copy_window_info, kCGWindowIsOnscreen, kCGWindowListOptionIncludingWindow, kCGWindowNumber,
+    };
+
+    let infos = copy_window_info(kCGWindowListOptionIncludingWindow, window_number)?;
+    // SAFETY: CGWindowListCopyWindowInfo returns an array of CFDictionary values with CFString
+    // keys. The get rule retains the array again, so both wrappers release it once.
+    let infos = unsafe {
+        CFArray::<CFDictionary<CFString, CFType>>::wrap_under_get_rule(infos.as_concrete_TypeRef())
+    };
+    // SAFETY: The keys are static CFString constants of CoreGraphics.
+    let (number_key, on_screen_key) = unsafe {
+        (
+            CFString::wrap_under_get_rule(kCGWindowNumber),
+            CFString::wrap_under_get_rule(kCGWindowIsOnscreen),
+        )
+    };
+    let info = infos.iter().find(|info| {
+        info.find(&number_key)
+            .and_then(|number| number.downcast::<CFNumber>())
+            .and_then(|number| number.to_i64())
+            == Some(i64::from(window_number))
+    })?;
+    // WindowServer leaves the key out for a window that is not on screen.
+    Some(
+        info.find(&on_screen_key)
+            .and_then(|on_screen| on_screen.downcast::<CFBoolean>())
+            .is_some_and(bool::from),
+    )
+}
+
 /// A transparent click-through overlay window for one monitor.
 ///
 /// `Window` owns the native winit window plus egui/wgpu integration required to render into it. It
@@ -119,13 +177,17 @@ impl Window {
             .await?;
         window.request_redraw();
 
-        Ok(Self {
+        let window = Self {
             inner: window,
             egui_state,
             painter,
             viewport_id,
             monitor,
-        })
+        };
+        #[cfg(target_os = "macos")]
+        window.join_all_spaces();
+
+        Ok(window)
     }
 
     pub fn id(&self) -> WindowId {
@@ -161,9 +223,9 @@ impl Window {
         self.egui_state.egui_ctx().set_theme(theme);
     }
 
-    /// Restore overlays without making them key or interrupting typing in the underlying app.
+    /// The AppKit window behind the winit window.
     #[cfg(target_os = "macos")]
-    pub fn set_visible(&self, visible: bool) {
+    fn ns_window(&self) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
         use objc2_app_kit::NSView;
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -174,7 +236,31 @@ impl Window {
         // SAFETY: Winit owns this live NSView, and overlay lifecycle operations run on the main
         // event-loop thread. Keep the window handle alive while accessing the view and its window.
         let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-        let window = view.window().expect("overlay view must belong to a window");
+        view.window().expect("overlay view must belong to a window")
+    }
+
+    /// Shows the window on every Space, also next to full-screen apps, and keeps it out of
+    /// Mission Control and the window cycle.
+    ///
+    /// Without this, the window stays on the Space where it was made, and macOS hides it when the
+    /// Space of its monitor changes. The collection behavior does not make the window key, so the
+    /// focus stays in the app under it.
+    #[cfg(target_os = "macos")]
+    fn join_all_spaces(&self) {
+        use objc2_app_kit::NSWindowCollectionBehavior;
+
+        self.ns_window().setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+    }
+
+    /// Restore overlays without making them key or interrupting typing in the underlying app.
+    #[cfg(target_os = "macos")]
+    pub fn set_visible(&self, visible: bool) {
+        let window = self.ns_window();
         if visible {
             window.orderFrontRegardless();
         } else {
@@ -185,6 +271,33 @@ impl Window {
     #[cfg(not(target_os = "macos"))]
     pub fn set_visible(&self, visible: bool) {
         self.inner.set_visible(visible);
+    }
+
+    /// Whether macOS shows the window now. macOS can order out a window, or leave it on another
+    /// Space, when the displays sleep and wake, and the window stays hidden until it is ordered
+    /// front again.
+    #[cfg(target_os = "macos")]
+    pub fn on_screen_state(&self) -> OnScreenState {
+        let window = self.ns_window();
+        let window_server_on_screen = u32::try_from(window.windowNumber())
+            .ok()
+            .and_then(window_server_on_screen)
+            .unwrap_or(true);
+        OnScreenState {
+            ordered_in: window.isVisible(),
+            on_active_space: window.isOnActiveSpace(),
+            window_server_on_screen,
+        }
+    }
+
+    /// Other platforms do not report this check: the window counts as shown.
+    #[cfg(not(target_os = "macos"))]
+    pub fn on_screen_state(&self) -> OnScreenState {
+        OnScreenState {
+            ordered_in: true,
+            on_active_space: true,
+            window_server_on_screen: true,
+        }
     }
 
     /// Controls whether the transparent overlay can receive pointer events.
