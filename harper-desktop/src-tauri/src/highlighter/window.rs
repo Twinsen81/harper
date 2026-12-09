@@ -14,6 +14,18 @@ use winit::window::{Window as WinitWindow, WindowButtons, WindowId, WindowLevel}
 use super::Error;
 use super::render_state::RenderState;
 
+/// What macOS reports about whether an overlay window is shown.
+///
+/// The occlusion state is not part of it: a window that is covered, or that is on a sleeping
+/// display, is still ordered in, and ordering it front again does not change that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnScreenState {
+    /// False after the window was ordered out.
+    pub ordered_in: bool,
+    /// False when the window is on a Space that is not on screen now.
+    pub on_active_space: bool,
+}
+
 /// A transparent click-through overlay window for one monitor.
 ///
 /// `Window` owns the native winit window plus egui/wgpu integration required to render into it. It
@@ -119,13 +131,17 @@ impl Window {
             .await?;
         window.request_redraw();
 
-        Ok(Self {
+        let window = Self {
             inner: window,
             egui_state,
             painter,
             viewport_id,
             monitor,
-        })
+        };
+        #[cfg(target_os = "macos")]
+        window.join_all_spaces();
+
+        Ok(window)
     }
 
     pub fn id(&self) -> WindowId {
@@ -161,9 +177,9 @@ impl Window {
         self.egui_state.egui_ctx().set_theme(theme);
     }
 
-    /// Restore overlays without making them key or interrupting typing in the underlying app.
+    /// The AppKit window behind the winit window.
     #[cfg(target_os = "macos")]
-    pub fn set_visible(&self, visible: bool) {
+    fn ns_window(&self) -> objc2::rc::Retained<objc2_app_kit::NSWindow> {
         use objc2_app_kit::NSView;
         use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
@@ -174,7 +190,31 @@ impl Window {
         // SAFETY: Winit owns this live NSView, and overlay lifecycle operations run on the main
         // event-loop thread. Keep the window handle alive while accessing the view and its window.
         let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-        let window = view.window().expect("overlay view must belong to a window");
+        view.window().expect("overlay view must belong to a window")
+    }
+
+    /// Shows the window on every Space, also next to full-screen apps, and keeps it out of
+    /// Mission Control and the window cycle.
+    ///
+    /// Without this, the window stays on the Space where it was made, and macOS hides it when the
+    /// Space of its monitor changes. The collection behavior does not make the window key, so the
+    /// focus stays in the app under it.
+    #[cfg(target_os = "macos")]
+    fn join_all_spaces(&self) {
+        use objc2_app_kit::NSWindowCollectionBehavior;
+
+        self.ns_window().setCollectionBehavior(
+            NSWindowCollectionBehavior::CanJoinAllSpaces
+                | NSWindowCollectionBehavior::Stationary
+                | NSWindowCollectionBehavior::FullScreenAuxiliary
+                | NSWindowCollectionBehavior::IgnoresCycle,
+        );
+    }
+
+    /// Restore overlays without making them key or interrupting typing in the underlying app.
+    #[cfg(target_os = "macos")]
+    pub fn set_visible(&self, visible: bool) {
+        let window = self.ns_window();
         if visible {
             window.orderFrontRegardless();
         } else {
@@ -185,6 +225,27 @@ impl Window {
     #[cfg(not(target_os = "macos"))]
     pub fn set_visible(&self, visible: bool) {
         self.inner.set_visible(visible);
+    }
+
+    /// Whether macOS shows the window now. macOS can order out a window, or leave it on another
+    /// Space, when the displays sleep and wake, and the window stays hidden until it is ordered
+    /// front again.
+    #[cfg(target_os = "macos")]
+    pub fn on_screen_state(&self) -> OnScreenState {
+        let window = self.ns_window();
+        OnScreenState {
+            ordered_in: window.isVisible(),
+            on_active_space: window.isOnActiveSpace(),
+        }
+    }
+
+    /// Other platforms do not report this check: the window counts as shown.
+    #[cfg(not(target_os = "macos"))]
+    pub fn on_screen_state(&self) -> OnScreenState {
+        OnScreenState {
+            ordered_in: true,
+            on_active_space: true,
+        }
     }
 
     /// Controls whether the transparent overlay can receive pointer events.
