@@ -72,6 +72,16 @@ fn push(queue: &mut Vec<MouseEvent>, event: MouseEvent) {
     }
 }
 
+/// Converts an AppKit screen position to the coordinates of the overlay and of
+/// `OsBroker::cursor_position`.
+///
+/// AppKit measures from the bottom-left corner of the main display with y up. The overlay uses
+/// Quartz coordinates, which measure from the top-left corner of the main display with y down.
+/// Both use points and the same x axis, so only y changes, on every display.
+fn overlay_position(x: f64, y: f64, main_display_height: f64) -> egui::Pos2 {
+    egui::pos2(x as f32, (main_display_height - y) as f32)
+}
+
 fn mouse_event(event: &NSEvent) -> Option<MouseEvent> {
     let kind = match event.r#type() {
         NSEventType::LeftMouseDown => MouseEventKind::LeftDown,
@@ -85,12 +95,15 @@ fn mouse_event(event: &NSEvent) -> Option<MouseEvent> {
         _ => u32::try_from(event.clickCount()).unwrap_or(0),
     };
     // An event without a window, like an event of another app, has its location in screen
-    // coordinates: points from the bottom-left corner of the main display, y up.
+    // coordinates.
     let location = event.locationInWindow();
-    let main_display_height = CGDisplay::main().bounds().size.height;
     Some(MouseEvent {
         kind,
-        position: egui::pos2(location.x as f32, (main_display_height - location.y) as f32),
+        position: overlay_position(
+            location.x,
+            location.y,
+            CGDisplay::main().bounds().size.height,
+        ),
         click_count,
         control_down: event
             .modifierFlags()
@@ -109,6 +122,83 @@ mod tests {
             click_count: 1,
             control_down: false,
         }
+    }
+
+    /// The height of a 1512 x 982 point main display.
+    const MAIN_HEIGHT: f64 = 982.0;
+
+    #[test]
+    fn main_display_corners_flip_y() {
+        assert_eq!(
+            overlay_position(0.0, MAIN_HEIGHT, MAIN_HEIGHT),
+            egui::pos2(0.0, 0.0)
+        );
+        assert_eq!(
+            overlay_position(1512.0, 0.0, MAIN_HEIGHT),
+            egui::pos2(1512.0, 982.0)
+        );
+        assert_eq!(
+            overlay_position(100.0, 882.0, MAIN_HEIGHT),
+            egui::pos2(100.0, 100.0)
+        );
+    }
+
+    #[test]
+    fn second_display_to_the_right_keeps_x_and_flips_y() {
+        // A 1920 x 1080 display right of the main display, top edges aligned. In Quartz it is
+        // x 1512..3432, y 0..1080. In AppKit it is y -98..982. A point 100 points below its top
+        // edge:
+        assert_eq!(
+            overlay_position(2000.0, 882.0, MAIN_HEIGHT),
+            egui::pos2(2000.0, 100.0)
+        );
+        // Its bottom edge is below the main display: negative y in AppKit.
+        assert_eq!(
+            overlay_position(2000.0, -98.0, MAIN_HEIGHT),
+            egui::pos2(2000.0, 1080.0)
+        );
+    }
+
+    #[test]
+    fn second_display_to_the_left_has_negative_x() {
+        // A 1920 x 1080 display left of the main display, bottom edges aligned. In Quartz it is
+        // x -1920..0, y -98..982.
+        assert_eq!(
+            overlay_position(-1000.0, 0.0, MAIN_HEIGHT),
+            egui::pos2(-1000.0, 982.0)
+        );
+        assert_eq!(
+            overlay_position(-1000.0, 1080.0, MAIN_HEIGHT),
+            egui::pos2(-1000.0, -98.0)
+        );
+    }
+
+    #[test]
+    fn second_display_above_has_negative_quartz_y() {
+        // A 1920 x 1080 display above the main display. In AppKit it is y 982..2062, in Quartz
+        // y -1080..0.
+        assert_eq!(
+            overlay_position(500.0, 2062.0, MAIN_HEIGHT),
+            egui::pos2(500.0, -1080.0)
+        );
+        assert_eq!(
+            overlay_position(500.0, 1082.0, MAIN_HEIGHT),
+            egui::pos2(500.0, -100.0)
+        );
+    }
+
+    #[test]
+    fn second_display_below_has_negative_appkit_y() {
+        // A 1920 x 1080 display below the main display. In AppKit it is y -1080..0, in Quartz
+        // y 982..2062.
+        assert_eq!(
+            overlay_position(500.0, -100.0, MAIN_HEIGHT),
+            egui::pos2(500.0, 1082.0)
+        );
+        assert_eq!(
+            overlay_position(500.0, -1080.0, MAIN_HEIGHT),
+            egui::pos2(500.0, 2062.0)
+        );
     }
 
     #[test]
