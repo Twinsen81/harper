@@ -24,6 +24,52 @@ pub struct OnScreenState {
     pub ordered_in: bool,
     /// False when the window is on a Space that is not on screen now.
     pub on_active_space: bool,
+    /// False when WindowServer keeps the window off screen (`kCGWindowIsOnscreen`), also when
+    /// AppKit reports it as ordered in and on the active Space. True when WindowServer does not
+    /// report the window: it leaves out some ordered-out windows, and `ordered_in` covers them.
+    pub window_server_on_screen: bool,
+}
+
+/// Whether WindowServer has the window with this number on screen (`kCGWindowIsOnscreen`).
+///
+/// It asks for this one window only. `None` when WindowServer does not report the window.
+#[cfg(target_os = "macos")]
+fn window_server_on_screen(window_number: u32) -> Option<bool> {
+    use core_foundation::array::CFArray;
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::CFString;
+    use core_graphics::window::{
+        copy_window_info, kCGWindowIsOnscreen, kCGWindowListOptionIncludingWindow, kCGWindowNumber,
+    };
+
+    let infos = copy_window_info(kCGWindowListOptionIncludingWindow, window_number)?;
+    // SAFETY: CGWindowListCopyWindowInfo returns an array of CFDictionary values with CFString
+    // keys. The get rule retains the array again, so both wrappers release it once.
+    let infos = unsafe {
+        CFArray::<CFDictionary<CFString, CFType>>::wrap_under_get_rule(infos.as_concrete_TypeRef())
+    };
+    // SAFETY: The keys are static CFString constants of CoreGraphics.
+    let (number_key, on_screen_key) = unsafe {
+        (
+            CFString::wrap_under_get_rule(kCGWindowNumber),
+            CFString::wrap_under_get_rule(kCGWindowIsOnscreen),
+        )
+    };
+    let info = infos.iter().find(|info| {
+        info.find(&number_key)
+            .and_then(|number| number.downcast::<CFNumber>())
+            .and_then(|number| number.to_i64())
+            == Some(i64::from(window_number))
+    })?;
+    // WindowServer leaves the key out for a window that is not on screen.
+    Some(
+        info.find(&on_screen_key)
+            .and_then(|on_screen| on_screen.downcast::<CFBoolean>())
+            .is_some_and(bool::from),
+    )
 }
 
 /// A transparent click-through overlay window for one monitor.
@@ -233,9 +279,14 @@ impl Window {
     #[cfg(target_os = "macos")]
     pub fn on_screen_state(&self) -> OnScreenState {
         let window = self.ns_window();
+        let window_server_on_screen = u32::try_from(window.windowNumber())
+            .ok()
+            .and_then(window_server_on_screen)
+            .unwrap_or(true);
         OnScreenState {
             ordered_in: window.isVisible(),
             on_active_space: window.isOnActiveSpace(),
+            window_server_on_screen,
         }
     }
 
@@ -245,6 +296,7 @@ impl Window {
         OnScreenState {
             ordered_in: true,
             on_active_space: true,
+            window_server_on_screen: true,
         }
     }
 

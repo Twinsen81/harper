@@ -241,9 +241,10 @@ impl OutsideInput {
 }
 
 /// Whether an overlay window that must be shown is hidden by macOS and must be ordered front
-/// again: it was ordered out, or it is on a Space that is not on screen.
+/// again: it was ordered out, it is on a Space that is not on screen, or WindowServer keeps it off
+/// screen while AppKit reports it as shown.
 fn must_order_front(must_show: bool, state: OnScreenState) -> bool {
-    must_show && !(state.ordered_in && state.on_active_space)
+    must_show && !(state.ordered_in && state.on_active_space && state.window_server_on_screen)
 }
 
 /// What to do with an overlay window after a check of its on-screen state.
@@ -420,8 +421,8 @@ impl WindowManagerApp {
         (self.refresh_config)();
     }
 
-    /// Orders front again each overlay window that must be shown but that macOS ordered out or
-    /// left on another Space, for example after the displays slept. Otherwise only a change of
+    /// Orders front again each overlay window that must be shown but that macOS ordered out, left
+    /// on another Space or keeps off screen, for example after the displays slept. Otherwise only a change of
     /// the highlighter's own hidden state shows the windows, so such a window would stay hidden
     /// until a restart.
     ///
@@ -438,8 +439,14 @@ impl WindowManagerApp {
             };
             if log {
                 eprintln!(
-                    "Ordering an overlay window front again: macOS hid it (ordered in: {}, on the active Space: {})",
-                    state.ordered_in, state.on_active_space
+                    "Ordering the overlay window of monitor {} front again: macOS hid it (ordered in: {}, on the active Space: {}, on screen in WindowServer: {})",
+                    window
+                        .monitor()
+                        .name()
+                        .unwrap_or_else(|| "without a name".to_string()),
+                    state.ordered_in,
+                    state.on_active_space,
+                    state.window_server_on_screen
                 );
             }
             window.set_visible(true);
@@ -873,14 +880,23 @@ mod tests {
     const SHOWN: OnScreenState = OnScreenState {
         ordered_in: true,
         on_active_space: true,
+        window_server_on_screen: true,
     };
     const ORDERED_OUT: OnScreenState = OnScreenState {
         ordered_in: false,
         on_active_space: true,
+        window_server_on_screen: false,
     };
     const OTHER_SPACE: OnScreenState = OnScreenState {
         ordered_in: true,
         on_active_space: false,
+        window_server_on_screen: false,
+    };
+    /// AppKit reports the window as shown, but WindowServer keeps it off screen.
+    const OFF_SCREEN_IN_WINDOW_SERVER: OnScreenState = OnScreenState {
+        ordered_in: true,
+        on_active_space: true,
+        window_server_on_screen: false,
     };
 
     #[test]
@@ -892,6 +908,26 @@ mod tests {
             OnScreenState {
                 ordered_in: false,
                 on_active_space: false,
+                window_server_on_screen: false,
+            }
+        ));
+    }
+
+    #[test]
+    fn window_that_window_server_keeps_off_screen_is_ordered_front() {
+        assert!(must_order_front(true, OFF_SCREEN_IN_WINDOW_SERVER));
+        assert!(!must_order_front(false, OFF_SCREEN_IN_WINDOW_SERVER));
+    }
+
+    #[test]
+    fn window_server_state_alone_does_not_hide_an_ordered_out_window() {
+        // An ordered-out window that WindowServer still reports for a moment is hidden too.
+        assert!(must_order_front(
+            true,
+            OnScreenState {
+                ordered_in: false,
+                on_active_space: true,
+                window_server_on_screen: true,
             }
         ));
     }
@@ -907,6 +943,21 @@ mod tests {
         assert!(!must_order_front(false, ORDERED_OUT));
         assert!(!must_order_front(false, OTHER_SPACE));
         assert!(!must_order_front(false, SHOWN));
+    }
+
+    #[test]
+    fn window_server_off_screen_window_is_logged_once() {
+        let mut hidden = HiddenWindows::default();
+        let window = WindowId::from(1);
+        assert_eq!(
+            hidden.check(window, true, OFF_SCREEN_IN_WINDOW_SERVER),
+            Reshow::OrderFront { log: true }
+        );
+        assert_eq!(
+            hidden.check(window, true, OFF_SCREEN_IN_WINDOW_SERVER),
+            Reshow::OrderFront { log: false }
+        );
+        assert_eq!(hidden.check(window, true, SHOWN), Reshow::Nothing);
     }
 
     #[test]
