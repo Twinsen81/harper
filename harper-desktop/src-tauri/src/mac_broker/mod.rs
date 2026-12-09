@@ -431,6 +431,18 @@ impl OsBroker for MacBroker {
         input_state::is_escape_key_down()
     }
 
+    fn left_mouse_down_count(&self) -> Option<u32> {
+        Some(input_state::left_mouse_down_count())
+    }
+
+    fn is_left_mouse_button_down(&self) -> bool {
+        input_state::is_left_mouse_button_down()
+    }
+
+    fn double_click_interval(&self) -> Duration {
+        input_state::double_click_interval()
+    }
+
     fn accessibility_permission_status(&self) -> AccessibilityPermissionStatus {
         if unsafe { AXIsProcessTrusted() } {
             AccessibilityPermissionStatus::Granted

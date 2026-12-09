@@ -1,6 +1,7 @@
 use harper_core::linting::Lint;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use crate::rect::ActionableLint;
 
@@ -80,6 +81,24 @@ pub trait OsBroker {
     /// Whether the Escape key is down now, also when another app has the keyboard focus.
     fn is_escape_key_down(&self) -> bool {
         false
+    }
+
+    /// Gets a count of left mouse button presses anywhere on the screen, also the presses that go
+    /// to other apps. Only a change of the count has a meaning; the count can wrap.
+    ///
+    /// `None` means the platform cannot observe clicks that go to other apps.
+    fn left_mouse_down_count(&self) -> Option<u32> {
+        None
+    }
+
+    /// Whether the left mouse button is down now, also when the press goes to another app.
+    fn is_left_mouse_button_down(&self) -> bool {
+        false
+    }
+
+    /// The longest time between two presses of a double-click.
+    fn double_click_interval(&self) -> Duration {
+        Duration::from_millis(500)
     }
 
     /// Whether the OS currently requires the overlay to be hidden.
