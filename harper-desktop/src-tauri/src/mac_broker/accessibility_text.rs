@@ -1,7 +1,7 @@
 use super::text_handler::{TextHandler, TextTarget, write_edits};
+use accessibility::Error;
 use accessibility::attribute::AXUIElementAttributes;
 use accessibility::ui_element::AXUIElement;
-use accessibility::{Error, TreeVisitor, TreeWalker, TreeWalkerFlow};
 use accessibility_sys::{
     AXUIElementCopyParameterizedAttributeValue, AXValueCreate, AXValueGetType, AXValueGetValue,
     AXValueRef, kAXBoundsForRangeParameterizedAttribute, kAXErrorIllegalArgument, kAXErrorNoValue,
@@ -23,6 +23,7 @@ use crate::os_broker::{ObservedText, TextObserver};
 use crate::rect::{ActionableLint, FixAllWriter, Rect};
 
 use super::LintCallback;
+use super::ax_walk::{WalkFlow, walk_ax_tree};
 use super::field_ids::FieldIds;
 
 /// PROTOTYPE: the observer of the linted text fields and the ids of the fields (see
@@ -156,10 +157,11 @@ pub struct RectCollector<'a> {
     observation: Option<RefCell<&'a mut TextObservation>>,
 }
 
-impl TreeVisitor for RectCollector<'_> {
-    fn enter_element(&self, element: &AXUIElement) -> TreeWalkerFlow {
+impl RectCollector<'_> {
+    /// Reads and lints one element of the walk when it is a supported text element.
+    pub fn visit(&self, element: &AXUIElement) -> WalkFlow {
         if !is_supported_text_element(element) {
-            return TreeWalkerFlow::Continue;
+            return WalkFlow::Continue;
         }
 
         let target = TextTarget {
@@ -169,7 +171,7 @@ impl TreeVisitor for RectCollector<'_> {
         };
         let Ok(string) = self.handler.read_text(&target) else {
             self.read_failed.set(true);
-            return TreeWalkerFlow::Continue;
+            return WalkFlow::Continue;
         };
 
         let mut rects = self.rects.borrow_mut();
@@ -230,9 +232,8 @@ impl TreeVisitor for RectCollector<'_> {
             }
         }
 
-        TreeWalkerFlow::Continue
+        WalkFlow::Continue
     }
-    fn exit_element(&self, _element: &AXUIElement) {}
 }
 
 impl<'a> RectCollector<'a> {
@@ -320,8 +321,9 @@ impl StaticTextCollector {
     }
 }
 
-impl TreeVisitor for StaticTextCollector {
-    fn enter_element(&self, element: &AXUIElement) -> TreeWalkerFlow {
+impl StaticTextCollector {
+    /// Collects one element of the walk when it is a non-empty `AXStaticText`.
+    fn visit(&self, element: &AXUIElement) -> WalkFlow {
         if let Ok(role) = element.role()
             && role == "AXStaticText"
             && let Ok(value) = element.value()
@@ -331,10 +333,8 @@ impl TreeVisitor for StaticTextCollector {
             self.texts.borrow_mut().push((element.clone(), string));
         }
 
-        TreeWalkerFlow::Continue
+        WalkFlow::Continue
     }
-
-    fn exit_element(&self, _element: &AXUIElement) {}
 }
 
 /// Finds `needle` within `haystack` starting at char offset `from`.
@@ -361,9 +361,10 @@ pub fn element_rect_for_text_range_with_fallback(
         return Some(rect);
     }
 
-    let walker = TreeWalker::new();
     let collector = StaticTextCollector::new();
-    walker.walk(element, &collector);
+    walk_ax_tree(element, "static text fallback", |child| {
+        collector.visit(child)
+    });
 
     let full_chars: Vec<char> = full_text.chars().collect();
     let mut cursor = 0usize;
