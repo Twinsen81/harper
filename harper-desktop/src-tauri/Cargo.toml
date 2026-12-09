@@ -50,10 +50,12 @@ chrono = { version = "0.4.45", default-features = false, features = ["clock", "s
 accessibility = "0.2.0"
 send_wrapper = "0.6.0"
 core-foundation = "0.10.1"
+block2 = "0.6.2"
 objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "libc",
+    "block2",
     "NSAppearance",
     "NSApplication",
     "NSEvent",

@@ -1,39 +1,51 @@
 //! Finds clicks on underlines without taking them from the app under the overlay.
 //!
-//! The overlay is click-through over the underlines, so every press goes to the app: it places
-//! the text cursor, and a double-click or a drag selects text. The highlighter reads the state of
-//! the left mouse button at each poll and opens the popup of an underline after a single click on
-//! it, without a drag.
-
-use std::time::{Duration, Instant};
+//! When the OS broker reports the mouse events of other apps, the overlay is click-through over
+//! the underlines, so every press goes to the app: it places the text cursor, and a double-click
+//! or a drag selects text. The highlighter follows the observed events and opens the popup of an
+//! underline after a single click on it, without a drag.
 
 use super::render_state::HitTarget;
+use crate::os_broker::{MouseEvent, MouseEventKind};
 
 /// The largest cursor movement, in points, from the press position that still counts as a click.
 /// A longer movement while the button is down is a drag, for example to select text.
 const DRAG_DISTANCE: f32 = 4.0;
 
-/// The largest distance, in points, between two presses of a double-click or a triple-click.
-const MULTI_CLICK_DISTANCE: f32 = 8.0;
+/// Whether the overlay must take the mouse when the cursor is over `hit`.
+///
+/// The popup always takes the mouse. The underlines take it only when the broker cannot observe
+/// the clicks of other apps (`passive_clicks` is false): then a click on an underline must reach
+/// the overlay to open the popup.
+pub fn takes_mouse(hit: HitTarget, passive_clicks: bool) -> bool {
+    match hit {
+        HitTarget::Popup => true,
+        HitTarget::Lint(_) => !passive_clicks,
+        HitTarget::None => false,
+    }
+}
 
-/// The most presses that one poll handles. A counter that jumps further after a reset is not a
-/// real burst of clicks.
-const MAX_PRESSES_PER_POLL: u32 = 3;
+/// What the overlay shows at the position of a mouse event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PopupView {
+    /// The hit target at the event position.
+    pub hit: HitTarget,
+    /// The lint whose popup is open.
+    pub popup_lint: Option<usize>,
+}
 
-/// The state of the left mouse button in one poll.
-#[derive(Debug, Clone, Copy)]
-pub struct LeftButtonSample {
-    /// The number of presses since the system started. Only a change has a meaning.
-    pub down_count: u32,
-    pub is_down: bool,
-    pub cursor: egui::Pos2,
-    pub time: Instant,
+/// What the overlay does after one observed mouse event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClickEffect {
+    Nothing,
+    ClosePopup,
+    OpenPopup(usize),
 }
 
 /// What was under the cursor when the left button went down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PressTarget {
-    /// The popup. egui handles the click, because the overlay takes the mouse over the popup.
+enum PressTarget {
+    /// The popup area. The overlay did not take this press, so the app under it got it.
     Popup,
     /// An underline. `popup_was_open` is true when the popup of this underline was open, so the
     /// press closes it.
@@ -42,42 +54,37 @@ pub enum PressTarget {
     Other,
 }
 
-/// Gets the press target from the hit target at the press position, the lint whose popup is
-/// open, and whether the overlay window received the press itself.
-pub fn press_target(
-    hit: HitTarget,
-    popup_lint: Option<usize>,
-    overlay_pressed: bool,
-) -> PressTarget {
-    match hit {
-        _ if overlay_pressed => PressTarget::Popup,
+fn press_target(view: PopupView) -> PressTarget {
+    match view.hit {
         HitTarget::Popup => PressTarget::Popup,
         HitTarget::Lint(index) => PressTarget::Underline {
-            popup_was_open: popup_lint == Some(index),
+            popup_was_open: view.popup_lint == Some(index),
         },
         HitTarget::None => PressTarget::Other,
     }
 }
 
-/// One finished press of the left button.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Click {
-    pub target: PressTarget,
+/// A press of the left button that is not released yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct HeldPress {
+    start: egui::Pos2,
+    target: PressTarget,
     /// 1 for a single click, 2 for the second press of a double-click, and so on.
-    pub click_count: u32,
-    /// Whether the cursor moved further than `DRAG_DISTANCE` from the press position.
-    pub dragged: bool,
+    click_count: u32,
+    control_down: bool,
+    /// Whether the cursor moved further than `DRAG_DISTANCE` from `start`.
+    dragged: bool,
 }
 
-/// Gets the lint whose popup a finished press opens, if any.
+/// Gets the lint whose popup a released press opens, if any.
 ///
-/// Only a single click without a drag, from an underline to an underline, opens a popup. A
-/// double-click, a triple-click and a drag select text in the app, so they open nothing. A click on
-/// an underline whose popup was open only closes that popup, and a click on the popup is left to
-/// egui.
-pub fn popup_to_open(click: Click, release_target: HitTarget) -> Option<usize> {
-    let single_click = click.click_count == 1 && !click.dragged;
-    match (click.target, release_target) {
+/// Only a single click without a drag and without Control, from an underline to an underline,
+/// opens a popup. A double-click, a triple-click and a drag select text in the app, and a Control
+/// click opens the app's context menu, so they open nothing. A click on an underline whose popup
+/// was open only closes that popup.
+fn popup_to_open(press: HeldPress, release_target: HitTarget) -> Option<usize> {
+    let single_click = press.click_count == 1 && !press.dragged && !press.control_down;
+    match (press.target, release_target) {
         (
             PressTarget::Underline {
                 popup_was_open: false,
@@ -88,29 +95,52 @@ pub fn popup_to_open(click: Click, release_target: HitTarget) -> Option<usize> {
     }
 }
 
-/// A press of the left button that is not released yet.
-#[derive(Debug, Clone, Copy)]
-struct HeldPress {
-    start: egui::Pos2,
-    click_count: u32,
-    dragged: bool,
-    target: PressTarget,
+/// Gets the next held press and the effect of one observed mouse event.
+///
+/// Every observed press closes an open popup: the monitor only reports events that went to
+/// other apps, so the press was outside the popup.
+fn next_state(
+    held: Option<HeldPress>,
+    event: MouseEvent,
+    view: PopupView,
+) -> (Option<HeldPress>, ClickEffect) {
+    let close_on_press = if view.popup_lint.is_some() {
+        ClickEffect::ClosePopup
+    } else {
+        ClickEffect::Nothing
+    };
+    let moved = |press: HeldPress| HeldPress {
+        dragged: press.dragged || press.start.distance(event.position) > DRAG_DISTANCE,
+        ..press
+    };
+
+    match event.kind {
+        MouseEventKind::OtherDown => (held, close_on_press),
+        MouseEventKind::LeftDown => (
+            Some(HeldPress {
+                start: event.position,
+                target: press_target(view),
+                click_count: event.click_count,
+                control_down: event.control_down,
+                dragged: false,
+            }),
+            close_on_press,
+        ),
+        MouseEventKind::LeftDragged => (held.map(moved), ClickEffect::Nothing),
+        MouseEventKind::LeftUp => {
+            let effect = held
+                .map(moved)
+                .and_then(|press| popup_to_open(press, view.hit))
+                .map_or(ClickEffect::Nothing, ClickEffect::OpenPopup);
+            (None, effect)
+        }
+    }
 }
 
-/// The last press, to count the presses of a double-click.
-#[derive(Debug, Clone, Copy)]
-struct LastPress {
-    at: egui::Pos2,
-    time: Instant,
-    click_count: u32,
-}
-
-/// Follows the presses of the left button from poll to poll.
+/// Follows the observed presses of the left button from event to event.
 #[derive(Default)]
 pub struct UnderlineClicks {
-    last_down_count: Option<u32>,
     held: Option<HeldPress>,
-    last_press: Option<LastPress>,
 }
 
 impl UnderlineClicks {
@@ -118,101 +148,18 @@ impl UnderlineClicks {
         Self::default()
     }
 
-    /// Stores the button state of one poll and gets the lint whose popup must open, if any.
-    ///
-    /// `sample` is `None` while the overlays are paused or the platform cannot read the button:
-    /// the state is then cleared, so a press from before the pause opens nothing. The first
-    /// sample after that is only a baseline. `target_at` gets the press target at a position, and
-    /// `hit_at` the hit target at the release position.
-    ///
-    /// The release position is the cursor at the poll that finds the button up, because the button
-    /// state has no position. A press and a release between two polls are a click at the cursor
-    /// position of the poll.
-    pub fn update(
-        &mut self,
-        sample: Option<LeftButtonSample>,
-        double_click_interval: Duration,
-        target_at: impl Fn(egui::Pos2) -> PressTarget,
-        hit_at: impl Fn(egui::Pos2) -> HitTarget,
-    ) -> Option<usize> {
-        let Some(sample) = sample else {
-            *self = Self::new();
-            return None;
-        };
-        // The first sample is only the baseline.
-        let last_down_count = self.last_down_count.replace(sample.down_count)?;
-        let presses = sample
-            .down_count
-            .wrapping_sub(last_down_count)
-            .min(MAX_PRESSES_PER_POLL);
-
-        let mut open = None;
-        if let Some(held) = self.held.take() {
-            let held = HeldPress {
-                dragged: held.dragged || is_drag(held.start, sample.cursor),
-                ..held
-            };
-            if presses > 0 || !sample.is_down {
-                open = release(held, hit_at(sample.cursor));
-            } else {
-                self.held = Some(held);
-            }
-        }
-
-        for press in 1..=presses {
-            let click_count =
-                self.next_click_count(sample.cursor, sample.time, double_click_interval);
-            self.last_press = Some(LastPress {
-                at: sample.cursor,
-                time: sample.time,
-                click_count,
-            });
-            let held = HeldPress {
-                start: sample.cursor,
-                click_count,
-                dragged: false,
-                target: target_at(sample.cursor),
-            };
-            if press == presses && sample.is_down {
-                self.held = Some(held);
-            } else {
-                open = release(held, hit_at(sample.cursor));
-            }
-        }
-
-        open
+    /// Handles one observed mouse event. `view` must describe the overlay at the event position
+    /// after the effects of the earlier events.
+    pub fn handle(&mut self, event: MouseEvent, view: PopupView) -> ClickEffect {
+        let (held, effect) = next_state(self.held, event, view);
+        self.held = held;
+        effect
     }
 
-    /// Counts a press at `at` as the next press of a double-click when it is close to the last
-    /// press in time and place.
-    fn next_click_count(
-        &self,
-        at: egui::Pos2,
-        time: Instant,
-        double_click_interval: Duration,
-    ) -> u32 {
-        self.last_press
-            .filter(|last| {
-                time.saturating_duration_since(last.time) <= double_click_interval
-                    && last.at.distance(at) <= MULTI_CLICK_DISTANCE
-            })
-            .map_or(1, |last| last.click_count.saturating_add(1))
+    /// Forgets a held press, for example while the overlays are paused.
+    pub fn forget(&mut self) {
+        self.held = None;
     }
-}
-
-fn is_drag(start: egui::Pos2, now: egui::Pos2) -> bool {
-    start.distance(now) > DRAG_DISTANCE
-}
-
-fn release(held: HeldPress, release_target: HitTarget) -> Option<usize> {
-    popup_to_open(
-        Click {
-            target: held.target,
-            click_count: held.click_count,
-            dragged: held.dragged,
-        },
-        release_target,
-    )
 }
 
 #[cfg(test)]
@@ -223,8 +170,6 @@ mod tests {
     const ON_OTHER_UNDERLINE: egui::Pos2 = egui::pos2(300.0, 100.0);
     const ON_POPUP: egui::Pos2 = egui::pos2(100.0, 200.0);
     const EMPTY: egui::Pos2 = egui::pos2(600.0, 600.0);
-    const INTERVAL: Duration = Duration::from_millis(500);
-    const POLL: Duration = Duration::from_millis(16);
 
     fn hit_at(pos: egui::Pos2) -> HitTarget {
         if pos.distance(ON_UNDERLINE) < 20.0 {
@@ -238,69 +183,82 @@ mod tests {
         }
     }
 
-    /// The overlay as the window manager sees it, with the popup of `popup_lint` open.
+    /// The overlay as the window manager drives it: it applies each effect before the next event.
     struct Overlay {
         clicks: UnderlineClicks,
         popup_lint: Option<usize>,
-        down_count: u32,
-        time: Instant,
     }
 
     impl Overlay {
         fn new(popup_lint: Option<usize>) -> Self {
-            let mut overlay = Self {
+            Self {
                 clicks: UnderlineClicks::new(),
                 popup_lint,
-                down_count: 0,
-                time: Instant::now(),
+            }
+        }
+
+        fn send(
+            &mut self,
+            kind: MouseEventKind,
+            position: egui::Pos2,
+            click_count: u32,
+            control_down: bool,
+        ) -> ClickEffect {
+            let event = MouseEvent {
+                kind,
+                position,
+                click_count,
+                control_down,
             };
-            assert_eq!(overlay.poll(false, EMPTY), None, "baseline");
-            overlay
+            let view = PopupView {
+                hit: hit_at(position),
+                popup_lint: self.popup_lint,
+            };
+            let effect = self.clicks.handle(event, view);
+            match effect {
+                ClickEffect::Nothing => {}
+                ClickEffect::ClosePopup => self.popup_lint = None,
+                ClickEffect::OpenPopup(index) => self.popup_lint = Some(index),
+            }
+            effect
         }
 
-        fn poll(&mut self, is_down: bool, cursor: egui::Pos2) -> Option<usize> {
-            self.time += POLL;
-            let popup_lint = self.popup_lint;
-            self.clicks.update(
-                Some(LeftButtonSample {
-                    down_count: self.down_count,
-                    is_down,
-                    cursor,
-                    time: self.time,
-                }),
-                INTERVAL,
-                |pos| press_target(hit_at(pos), popup_lint, false),
-                hit_at,
-            )
+        fn down(&mut self, position: egui::Pos2, click_count: u32) -> ClickEffect {
+            self.send(MouseEventKind::LeftDown, position, click_count, false)
         }
 
-        fn press(&mut self, cursor: egui::Pos2) -> Option<usize> {
-            self.down_count = self.down_count.wrapping_add(1);
-            self.poll(true, cursor)
+        fn drag(&mut self, position: egui::Pos2) -> ClickEffect {
+            self.send(MouseEventKind::LeftDragged, position, 0, false)
         }
 
-        fn release(&mut self, cursor: egui::Pos2) -> Option<usize> {
-            self.poll(false, cursor)
+        fn up(&mut self, position: egui::Pos2, click_count: u32) -> ClickEffect {
+            self.send(MouseEventKind::LeftUp, position, click_count, false)
         }
 
-        fn wait(&mut self, duration: Duration) {
-            self.time += duration;
+        fn click(&mut self, position: egui::Pos2, click_count: u32) -> ClickEffect {
+            self.down(position, click_count);
+            self.up(position, click_count)
         }
     }
+
+    fn press(target: PressTarget, click_count: u32) -> HeldPress {
+        HeldPress {
+            start: ON_UNDERLINE,
+            target,
+            click_count,
+            control_down: false,
+            dragged: false,
+        }
+    }
+
+    const UNDERLINE: PressTarget = PressTarget::Underline {
+        popup_was_open: false,
+    };
 
     #[test]
     fn single_click_on_underline_opens_its_popup() {
         assert_eq!(
-            popup_to_open(
-                Click {
-                    target: PressTarget::Underline {
-                        popup_was_open: false
-                    },
-                    click_count: 1,
-                    dragged: false,
-                },
-                HitTarget::Lint(3),
-            ),
+            popup_to_open(press(UNDERLINE, 1), HitTarget::Lint(3)),
             Some(3)
         );
     }
@@ -308,250 +266,168 @@ mod tests {
     #[test]
     fn double_click_and_triple_click_open_nothing() {
         for click_count in [2, 3] {
-            let click = Click {
-                target: PressTarget::Underline {
-                    popup_was_open: false,
-                },
-                click_count,
-                dragged: false,
-            };
-            assert_eq!(popup_to_open(click, HitTarget::Lint(0)), None);
+            assert_eq!(
+                popup_to_open(press(UNDERLINE, click_count), HitTarget::Lint(0)),
+                None
+            );
         }
     }
 
     #[test]
     fn drag_from_underline_opens_nothing() {
-        let click = Click {
-            target: PressTarget::Underline {
-                popup_was_open: false,
-            },
-            click_count: 1,
+        let dragged = HeldPress {
             dragged: true,
+            ..press(UNDERLINE, 1)
         };
-        assert_eq!(popup_to_open(click, HitTarget::Lint(0)), None);
+        assert_eq!(popup_to_open(dragged, HitTarget::Lint(0)), None);
+    }
+
+    #[test]
+    fn control_click_opens_nothing() {
+        let control_click = HeldPress {
+            control_down: true,
+            ..press(UNDERLINE, 1)
+        };
+        assert_eq!(popup_to_open(control_click, HitTarget::Lint(0)), None);
     }
 
     #[test]
     fn click_on_underline_with_open_popup_only_closes_it() {
-        let click = Click {
-            target: PressTarget::Underline {
-                popup_was_open: true,
-            },
-            click_count: 1,
-            dragged: false,
+        let target = PressTarget::Underline {
+            popup_was_open: true,
         };
-        assert_eq!(popup_to_open(click, HitTarget::Lint(0)), None);
+        assert_eq!(popup_to_open(press(target, 1), HitTarget::Lint(0)), None);
     }
 
     #[test]
-    fn click_on_popup_or_elsewhere_opens_nothing() {
+    fn click_on_popup_area_or_elsewhere_opens_nothing() {
         for target in [PressTarget::Popup, PressTarget::Other] {
-            let click = Click {
-                target,
-                click_count: 1,
-                dragged: false,
-            };
-            assert_eq!(popup_to_open(click, HitTarget::Lint(0)), None);
+            assert_eq!(popup_to_open(press(target, 1), HitTarget::Lint(0)), None);
         }
     }
 
     #[test]
     fn release_outside_underline_opens_nothing() {
-        let click = Click {
-            target: PressTarget::Underline {
-                popup_was_open: false,
-            },
-            click_count: 1,
-            dragged: false,
-        };
-        assert_eq!(popup_to_open(click, HitTarget::None), None);
-        assert_eq!(popup_to_open(click, HitTarget::Popup), None);
-    }
-
-    #[test]
-    fn press_target_follows_hit_target_and_open_popup() {
-        assert_eq!(
-            press_target(HitTarget::Lint(1), Some(0), false),
-            PressTarget::Underline {
-                popup_was_open: false
-            }
-        );
-        assert_eq!(
-            press_target(HitTarget::Lint(0), Some(0), false),
-            PressTarget::Underline {
-                popup_was_open: true
-            }
-        );
-        assert_eq!(
-            press_target(HitTarget::Popup, Some(0), false),
-            PressTarget::Popup
-        );
-        assert_eq!(
-            press_target(HitTarget::None, None, false),
-            PressTarget::Other
-        );
-    }
-
-    #[test]
-    fn press_that_the_overlay_received_is_a_popup_press() {
-        // The popup can close before the poll, for example after a suggestion was applied, and
-        // leave an underline under the cursor.
-        assert_eq!(
-            press_target(HitTarget::Lint(0), None, true),
-            PressTarget::Popup
-        );
-        assert_eq!(
-            press_target(HitTarget::None, None, true),
-            PressTarget::Popup
-        );
+        assert_eq!(popup_to_open(press(UNDERLINE, 1), HitTarget::None), None);
+        assert_eq!(popup_to_open(press(UNDERLINE, 1), HitTarget::Popup), None);
     }
 
     #[test]
     fn popup_opens_when_the_button_goes_up() {
         let mut overlay = Overlay::new(None);
-        assert_eq!(overlay.press(ON_UNDERLINE), None);
-        assert_eq!(overlay.poll(true, ON_UNDERLINE), None);
-        assert_eq!(overlay.release(ON_UNDERLINE), Some(0));
-        assert_eq!(overlay.poll(false, ON_UNDERLINE), None, "only once");
-    }
-
-    #[test]
-    fn click_between_two_polls_opens_popup() {
-        let mut overlay = Overlay::new(None);
-        overlay.down_count += 1;
-        assert_eq!(overlay.release(ON_UNDERLINE), Some(0));
+        assert_eq!(overlay.down(ON_UNDERLINE, 1), ClickEffect::Nothing);
+        assert_eq!(overlay.up(ON_UNDERLINE, 1), ClickEffect::OpenPopup(0));
     }
 
     #[test]
     fn small_movement_during_click_is_no_drag() {
         let mut overlay = Overlay::new(None);
-        overlay.press(ON_UNDERLINE);
-        overlay.poll(true, ON_UNDERLINE + egui::vec2(2.0, 1.0));
+        overlay.down(ON_UNDERLINE, 1);
+        overlay.drag(ON_UNDERLINE + egui::vec2(2.0, 1.0));
         assert_eq!(
-            overlay.release(ON_UNDERLINE + egui::vec2(3.0, 0.0)),
-            Some(0)
+            overlay.up(ON_UNDERLINE + egui::vec2(3.0, 0.0), 1),
+            ClickEffect::OpenPopup(0)
         );
     }
 
     #[test]
     fn drag_back_to_start_opens_nothing() {
         let mut overlay = Overlay::new(None);
-        overlay.press(ON_UNDERLINE);
-        overlay.poll(true, ON_UNDERLINE + egui::vec2(15.0, 0.0));
-        assert_eq!(overlay.release(ON_UNDERLINE), None);
+        overlay.down(ON_UNDERLINE, 1);
+        overlay.drag(ON_UNDERLINE + egui::vec2(15.0, 0.0));
+        assert_eq!(overlay.up(ON_UNDERLINE, 1), ClickEffect::Nothing);
     }
 
     #[test]
     fn drag_to_other_underline_opens_nothing() {
         let mut overlay = Overlay::new(None);
-        overlay.press(ON_UNDERLINE);
-        assert_eq!(overlay.release(ON_OTHER_UNDERLINE), None);
+        overlay.down(ON_UNDERLINE, 1);
+        assert_eq!(overlay.up(ON_OTHER_UNDERLINE, 1), ClickEffect::Nothing);
     }
 
     #[test]
-    fn double_click_opens_popup_only_after_its_first_click() {
+    fn double_click_opens_popup_after_first_click_and_closes_it_at_second_press() {
         let mut overlay = Overlay::new(None);
-        overlay.press(ON_UNDERLINE);
-        assert_eq!(overlay.release(ON_UNDERLINE), Some(0));
-        // The window manager opened the popup. The second press closes it.
-        overlay.popup_lint = Some(0);
-        overlay.wait(Duration::from_millis(100));
-        overlay.press(ON_UNDERLINE);
-        overlay.popup_lint = None;
-        assert_eq!(overlay.release(ON_UNDERLINE), None);
-        // The third press of a triple-click.
-        overlay.press(ON_UNDERLINE);
-        assert_eq!(overlay.release(ON_UNDERLINE), None);
-    }
-
-    #[test]
-    fn second_press_of_double_click_without_popup_opens_nothing() {
-        let mut overlay = Overlay::new(None);
-        overlay.press(ON_UNDERLINE);
-        overlay.release(ON_UNDERLINE);
-        overlay.press(ON_UNDERLINE);
-        assert_eq!(overlay.release(ON_UNDERLINE), None);
-    }
-
-    #[test]
-    fn slow_second_click_is_a_new_single_click() {
-        let mut overlay = Overlay::new(None);
-        overlay.press(ON_UNDERLINE);
-        overlay.release(ON_UNDERLINE);
-        overlay.wait(INTERVAL);
-        overlay.press(ON_UNDERLINE);
-        assert_eq!(overlay.release(ON_UNDERLINE), Some(0));
-    }
-
-    #[test]
-    fn quick_click_at_other_place_is_a_new_single_click() {
-        let mut overlay = Overlay::new(None);
-        overlay.press(EMPTY);
-        overlay.release(EMPTY);
-        overlay.press(ON_UNDERLINE);
-        assert_eq!(overlay.release(ON_UNDERLINE), Some(0));
-    }
-
-    #[test]
-    fn two_clicks_between_two_polls_are_a_double_click() {
-        let mut overlay = Overlay::new(None);
-        overlay.down_count += 2;
-        assert_eq!(overlay.release(ON_UNDERLINE), None);
+        assert_eq!(overlay.click(ON_UNDERLINE, 1), ClickEffect::OpenPopup(0));
+        assert_eq!(overlay.down(ON_UNDERLINE, 2), ClickEffect::ClosePopup);
+        assert_eq!(overlay.up(ON_UNDERLINE, 2), ClickEffect::Nothing);
+        assert_eq!(overlay.click(ON_UNDERLINE, 3), ClickEffect::Nothing);
+        assert_eq!(overlay.popup_lint, None);
     }
 
     #[test]
     fn click_on_underline_with_its_popup_open_closes_it_and_reopens_nothing() {
         let mut overlay = Overlay::new(Some(0));
-        overlay.press(ON_UNDERLINE);
-        // The window manager closed the popup at the press.
-        overlay.popup_lint = None;
-        assert_eq!(overlay.release(ON_UNDERLINE), None);
+        assert_eq!(overlay.down(ON_UNDERLINE, 1), ClickEffect::ClosePopup);
+        assert_eq!(overlay.up(ON_UNDERLINE, 1), ClickEffect::Nothing);
+        // The next single click opens it again.
+        assert_eq!(overlay.click(ON_UNDERLINE, 1), ClickEffect::OpenPopup(0));
     }
 
     #[test]
-    fn click_on_other_underline_with_popup_open_opens_its_popup() {
+    fn click_on_other_underline_with_popup_open_switches_popup() {
         let mut overlay = Overlay::new(Some(0));
-        overlay.press(ON_OTHER_UNDERLINE);
-        overlay.popup_lint = None;
-        assert_eq!(overlay.release(ON_OTHER_UNDERLINE), Some(1));
+        assert_eq!(overlay.down(ON_OTHER_UNDERLINE, 1), ClickEffect::ClosePopup);
+        assert_eq!(overlay.up(ON_OTHER_UNDERLINE, 1), ClickEffect::OpenPopup(1));
     }
 
     #[test]
-    fn click_on_popup_opens_nothing() {
+    fn click_elsewhere_closes_popup() {
         let mut overlay = Overlay::new(Some(0));
-        overlay.press(ON_POPUP);
-        assert_eq!(overlay.release(ON_POPUP), None);
+        assert_eq!(overlay.down(EMPTY, 1), ClickEffect::ClosePopup);
+        assert_eq!(overlay.up(EMPTY, 1), ClickEffect::Nothing);
     }
 
     #[test]
-    fn press_held_at_the_baseline_opens_nothing() {
-        let mut overlay = Overlay::new(None);
-        overlay.clicks = UnderlineClicks::new();
-        assert_eq!(overlay.poll(true, ON_UNDERLINE), None);
-        assert_eq!(overlay.release(ON_UNDERLINE), None);
+    fn observed_press_in_popup_area_closes_popup_and_opens_nothing() {
+        // The overlay did not take the press yet, so the app under the popup got it.
+        let mut overlay = Overlay::new(Some(0));
+        assert_eq!(overlay.down(ON_POPUP, 1), ClickEffect::ClosePopup);
+        assert_eq!(overlay.up(ON_UNDERLINE, 1), ClickEffect::Nothing);
     }
 
     #[test]
-    fn pause_forgets_a_held_press() {
-        let mut overlay = Overlay::new(None);
-        overlay.press(ON_UNDERLINE);
-        let none = overlay
-            .clicks
-            .update(None, INTERVAL, |_| PressTarget::Other, hit_at);
-        assert_eq!(none, None);
-        assert_eq!(overlay.release(ON_UNDERLINE), None, "new baseline");
-        overlay.press(ON_UNDERLINE);
-        assert_eq!(overlay.release(ON_UNDERLINE), Some(0));
+    fn right_click_closes_popup_and_keeps_held_press() {
+        let mut overlay = Overlay::new(Some(0));
+        assert_eq!(
+            overlay.send(MouseEventKind::OtherDown, EMPTY, 1, false),
+            ClickEffect::ClosePopup
+        );
+        assert_eq!(
+            overlay.send(MouseEventKind::OtherDown, EMPTY, 1, false),
+            ClickEffect::Nothing
+        );
+        overlay.down(ON_UNDERLINE, 1);
+        overlay.send(MouseEventKind::OtherDown, EMPTY, 1, false);
+        assert_eq!(overlay.up(ON_UNDERLINE, 1), ClickEffect::OpenPopup(0));
     }
 
     #[test]
-    fn wrapped_press_count_is_a_press() {
+    fn control_click_on_underline_opens_nothing() {
         let mut overlay = Overlay::new(None);
-        overlay.clicks = UnderlineClicks::new();
-        overlay.down_count = u32::MAX;
-        overlay.poll(false, EMPTY);
-        overlay.press(ON_UNDERLINE);
-        assert_eq!(overlay.down_count, 0);
-        assert_eq!(overlay.release(ON_UNDERLINE), Some(0));
+        overlay.send(MouseEventKind::LeftDown, ON_UNDERLINE, 1, true);
+        assert_eq!(
+            overlay.send(MouseEventKind::LeftUp, ON_UNDERLINE, 1, true),
+            ClickEffect::Nothing
+        );
+    }
+
+    #[test]
+    fn release_without_observed_press_opens_nothing() {
+        let mut overlay = Overlay::new(None);
+        assert_eq!(overlay.up(ON_UNDERLINE, 1), ClickEffect::Nothing);
+        overlay.down(ON_UNDERLINE, 1);
+        overlay.clicks.forget();
+        assert_eq!(overlay.up(ON_UNDERLINE, 1), ClickEffect::Nothing);
+    }
+
+    #[test]
+    fn underlines_take_the_mouse_only_without_passive_clicks() {
+        assert!(takes_mouse(HitTarget::Popup, true));
+        assert!(takes_mouse(HitTarget::Popup, false));
+        assert!(!takes_mouse(HitTarget::Lint(0), true));
+        assert!(takes_mouse(HitTarget::Lint(0), false));
+        assert!(!takes_mouse(HitTarget::None, true));
+        assert!(!takes_mouse(HitTarget::None, false));
     }
 }

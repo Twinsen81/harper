@@ -380,15 +380,15 @@ impl RenderState {
     }
 
     /// Whether a click at `pos` must close the popup: a popup is open, its drawn bounds are
-    /// known, and the click is outside the popup.
+    /// known, and the click is outside the popup and outside every lint.
     ///
     /// Bounds are unknown between a geometry change and the next frame, so a click then does not
-    /// count as outside. A click on a lint also closes the popup: the click goes to the app under
-    /// the overlay, and a single click opens that lint's popup only when the button goes up.
+    /// count as outside. A click on a lint is left to the lint selection, which opens that lint's
+    /// popup.
     pub fn click_closes_popup(&self, pos: egui::Pos2) -> bool {
         self.has_popup()
             && self.popup_layout().is_some()
-            && self.hit_target_at_pos(pos) != HitTarget::Popup
+            && self.hit_target_at_pos(pos) == HitTarget::None
     }
 
     /// Checks if a given position touches a hit target.
@@ -1344,9 +1344,7 @@ mod tests {
     }
 
     #[test]
-    fn click_on_lint_closes_popup() {
-        // The underlines are click-through, so a click on a word with the popup open goes to the
-        // app and closes the popup. A single click on another lint opens its popup at the release.
+    fn click_on_lint_is_left_to_lint_selection() {
         let mut other = lint_near_bottom();
         other.rect.x = 1200.0;
         let state = painted_popup(vec![lint_at(100.0), other]);
@@ -1354,9 +1352,8 @@ mod tests {
         let on_own = egui::pos2(110.0, 110.0);
         assert_eq!(state.hit_target_at_pos(on_other), HitTarget::Lint(1));
         assert_eq!(state.hit_target_at_pos(on_own), HitTarget::Lint(0));
-        assert_eq!(state.popup_lint(), Some(0));
-        assert!(state.click_closes_popup(on_other));
-        assert!(state.click_closes_popup(on_own));
+        assert!(!state.click_closes_popup(on_other));
+        assert!(!state.click_closes_popup(on_own));
     }
 
     #[test]

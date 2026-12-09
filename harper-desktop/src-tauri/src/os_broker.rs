@@ -1,7 +1,6 @@
 use harper_core::linting::Lint;
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use crate::rect::ActionableLint;
 
@@ -24,6 +23,29 @@ pub struct TextObserver {
     /// identify the fields and forgets the fields that it knows.
     pub is_active: Box<dyn Fn() -> bool>,
     pub observe: Box<dyn FnMut(&ObservedText)>,
+}
+
+/// The kind of a mouse event that went to another app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseEventKind {
+    LeftDown,
+    LeftDragged,
+    LeftUp,
+    /// A press of the right button or of another button.
+    OtherDown,
+}
+
+/// A mouse event that went to another app. The highlighter only observes it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MouseEvent {
+    pub kind: MouseEventKind,
+    /// The position on the screen, in the coordinates of [`OsBroker::cursor_position`].
+    pub position: egui::Pos2,
+    /// 1 for a single click, 2 for the second press of a double-click, and so on. Only presses
+    /// and releases have a click count.
+    pub click_count: u32,
+    /// Whether the Control key was down, which makes a left click a context-menu click on macOS.
+    pub control_down: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -83,22 +105,13 @@ pub trait OsBroker {
         false
     }
 
-    /// Gets a count of left mouse button presses anywhere on the screen, also the presses that go
-    /// to other apps. Only a change of the count has a meaning; the count can wrap.
+    /// Gets the mouse events that went to other apps since the last call, oldest first. The
+    /// broker only observes them, so the apps still get every click.
     ///
-    /// `None` means the platform cannot observe clicks that go to other apps.
-    fn left_mouse_down_count(&self) -> Option<u32> {
+    /// `None` means the platform cannot observe these events. Then the overlay takes the clicks
+    /// on underlines itself.
+    fn take_mouse_events(&mut self) -> Option<Vec<MouseEvent>> {
         None
-    }
-
-    /// Whether the left mouse button is down now, also when the press goes to another app.
-    fn is_left_mouse_button_down(&self) -> bool {
-        false
-    }
-
-    /// The longest time between two presses of a double-click.
-    fn double_click_interval(&self) -> Duration {
-        Duration::from_millis(500)
     }
 
     /// Whether the OS currently requires the overlay to be hidden.

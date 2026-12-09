@@ -10,6 +10,7 @@ mod field_ids;
 mod focused_target;
 mod focused_window_pid;
 mod input_state;
+mod mouse_monitor;
 mod screenshot;
 mod shown_target;
 mod text_handler;
@@ -39,8 +40,11 @@ use std::{
     time::Instant,
 };
 
-use crate::os_broker::{AccessibilityPermissionStatus, AppSearchResult, OsBroker, TextObserver};
+use crate::os_broker::{
+    AccessibilityPermissionStatus, AppSearchResult, MouseEvent, OsBroker, TextObserver,
+};
 use crate::rect::ActionableLint;
+use mouse_monitor::MouseMonitor;
 
 pub use self::appearance::system_theme;
 
@@ -86,6 +90,10 @@ pub struct MacBroker {
     /// PROTOTYPE: the observer of the suggestion log. Wrapped like `last_focused`; only the
     /// highlighter sets it.
     text_observation: Option<SendWrapper<TextObservation>>,
+    /// The monitor of the mouse events that go to other apps, created on the first
+    /// `take_mouse_events` call on the highlighter's main thread. `None` inside means that macOS
+    /// did not install it.
+    mouse_monitor: Option<SendWrapper<Option<MouseMonitor>>>,
 }
 
 impl MacBroker {
@@ -102,6 +110,7 @@ impl MacBroker {
             screenshot_poll: ScreenshotPoll::new(Instant::now()),
             shown_target: None,
             text_observation: None,
+            mouse_monitor: None,
         }
     }
 
@@ -431,16 +440,11 @@ impl OsBroker for MacBroker {
         input_state::is_escape_key_down()
     }
 
-    fn left_mouse_down_count(&self) -> Option<u32> {
-        Some(input_state::left_mouse_down_count())
-    }
-
-    fn is_left_mouse_button_down(&self) -> bool {
-        input_state::is_left_mouse_button_down()
-    }
-
-    fn double_click_interval(&self) -> Duration {
-        input_state::double_click_interval()
+    fn take_mouse_events(&mut self) -> Option<Vec<MouseEvent>> {
+        self.mouse_monitor
+            .get_or_insert_with(|| SendWrapper::new(MouseMonitor::new()))
+            .as_ref()
+            .map(MouseMonitor::take_events)
     }
 
     fn accessibility_permission_status(&self) -> AccessibilityPermissionStatus {
