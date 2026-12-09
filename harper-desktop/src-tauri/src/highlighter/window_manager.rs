@@ -380,6 +380,75 @@ impl WindowManagerApp {
         (self.refresh_config)();
     }
 
+    /// Matches the overlay windows to the monitors: creates a window for each monitor that has
+    /// none, and moves a window back onto its monitor when macOS moved it to another display.
+    ///
+    /// macOS can leave sleeping displays out of the monitor list, so a highlighter that starts
+    /// while the displays sleep (for example after an automatic restart) can start with no
+    /// windows, and a monitor that was gone for a while can come back. Calling this again after
+    /// the displays wake fixes both.
+    ///
+    /// Returns the errors of the windows that could not be created. Those monitors are tried
+    /// again at the next call.
+    fn sync_windows_with_monitors(&mut self, event_loop: &ActiveEventLoop) -> Vec<Error> {
+        // Before the monitor query: no windows while the displays sleep (#3874), and fewer
+        // queries while the display list can change.
+        if all_displays_asleep() {
+            return Vec::new();
+        }
+        // winit panics when a display disappears during the query (`expect("invalid display
+        // ID")`). Skip this poll then; the panic hook has written the place to the log.
+        let Ok(available) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            event_loop.available_monitors().collect::<Vec<_>>()
+        })) else {
+            return Vec::new();
+        };
+
+        for window in &self.windows {
+            let current = window.current_monitor();
+            if must_move_back(current.as_ref(), window.monitor(), &available) {
+                window.move_to_monitor();
+                eprintln!("Moved an overlay window back onto its monitor");
+            }
+        }
+
+        let covered = self
+            .windows
+            .iter()
+            .map(|window| window.monitor().clone())
+            .collect::<Vec<_>>();
+        let mut errors = Vec::new();
+        for monitor in monitors_without_window(&available, &covered) {
+            match self.new_window(event_loop, monitor) {
+                Ok(window) => {
+                    self.windows.push(window);
+                    eprintln!(
+                        "Created an overlay window for a monitor; {} windows now",
+                        self.windows.len()
+                    );
+                }
+                Err(error) => errors.push(error),
+            }
+        }
+
+        errors
+    }
+
+    fn new_window(
+        &self,
+        event_loop: &ActiveEventLoop,
+        monitor: winit::monitor::MonitorHandle,
+    ) -> Result<Window, Error> {
+        let window = pollster::block_on(Window::new(
+            event_loop,
+            monitor,
+            !self.overlays_hidden,
+            self.theme,
+        ))?;
+        window.set_cursor_hittest(self.cursor_hittest_enabled)?;
+        Ok(window)
+    }
+
     /// Toggles native click-through behavior based on the cursor's current interactive Harper target,
     /// keeping editor clicks from being swallowed when the pointer is outside highlights and popups.
     fn update_cursor_hittest(&mut self, event_loop: &ActiveEventLoop) {
@@ -467,6 +536,11 @@ impl ApplicationHandler for WindowManagerApp {
             self.refresh_config();
             // `ThemeChanged` reports most appearance changes at once; this poll is the fallback.
             self.update_theme();
+            // A monitor that was connected, or that woke up, after the start needs a window.
+            // A failed window does not stop the other overlays: it is tried again next time.
+            for error in self.sync_windows_with_monitors(event_loop) {
+                eprintln!("Cannot create an overlay window, trying again later: {error}");
+            }
             self.last_config_poll = Instant::now();
         }
 
@@ -525,23 +599,15 @@ impl ApplicationHandler for WindowManagerApp {
             return;
         }
 
-        let monitors = event_loop.available_monitors().collect::<Vec<_>>();
         self.theme = system_theme();
-
-        for monitor in monitors {
-            match pollster::block_on(Window::new(
-                event_loop,
-                monitor,
-                !self.overlays_hidden,
-                self.theme,
-            )) {
-                Ok(window) => self.windows.push(window),
-                Err(error) => {
-                    self.error = Some(error);
-                    event_loop.exit();
-                    return;
-                }
-            }
+        let errors = self.sync_windows_with_monitors(event_loop);
+        if start_failed(self.windows.len(), errors.len()) {
+            self.error = errors.into_iter().next();
+            event_loop.exit();
+            return;
+        }
+        for error in errors {
+            eprintln!("Cannot create an overlay window, trying again later: {error}");
         }
     }
 
@@ -632,6 +698,30 @@ impl ApplicationHandler for WindowManagerApp {
     }
 }
 
+/// The monitors in `available` that have no overlay window yet. Call it only while a display is
+/// awake: macOS can report an incomplete list while the displays sleep.
+fn monitors_without_window<M: PartialEq + Clone>(available: &[M], covered: &[M]) -> Vec<M> {
+    available
+        .iter()
+        .filter(|monitor| !covered.contains(monitor))
+        .cloned()
+        .collect()
+}
+
+/// Whether a window must move back onto its `target` monitor: the monitor is in the list again,
+/// but the window is on another display, for example because macOS moved it there while the
+/// monitor was gone. An unknown current monitor is left alone.
+fn must_move_back<M: PartialEq>(current: Option<&M>, target: &M, available: &[M]) -> bool {
+    available.contains(target) && current.is_some_and(|current| current != target)
+}
+
+/// Whether the highlighter must stop at start: no window exists and creating one failed. With at
+/// least one window, or with no monitor to cover yet (displays asleep), it keeps running and
+/// tries the missing windows again at the next poll.
+fn start_failed(windows: usize, failures: usize) -> bool {
+    windows == 0 && failures > 0
+}
+
 /// Whether macOS reports no awake, drawable displays. Sleeping displays may disappear from the
 /// active list, so an empty list also pauses rendering. On query failure, leave rendering enabled
 /// rather than indefinitely hiding highlights.
@@ -668,6 +758,48 @@ fn system_theme() -> egui::Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_creates_a_window_for_each_monitor() {
+        assert_eq!(monitors_without_window(&[1, 2], &[]), vec![1, 2]);
+    }
+
+    #[test]
+    fn monitor_that_appears_later_gets_a_window() {
+        // Started while the displays slept: no monitor, no window. After the wake both
+        // monitors are back, and an external monitor connected later is added too.
+        assert_eq!(monitors_without_window::<u32>(&[], &[]), Vec::<u32>::new());
+        assert_eq!(monitors_without_window(&[1, 2], &[]), vec![1, 2]);
+        assert_eq!(monitors_without_window(&[1, 2, 3], &[1, 2]), vec![3]);
+    }
+
+    #[test]
+    fn covered_monitors_get_no_second_window() {
+        assert!(monitors_without_window(&[1, 2], &[2, 1]).is_empty());
+        // A window stays when its monitor leaves the list for a while.
+        assert!(monitors_without_window(&[1], &[1, 2]).is_empty());
+    }
+
+    #[test]
+    fn window_moves_back_when_its_monitor_returns() {
+        // macOS moved the window of monitor 2 to monitor 1 while monitor 2 was gone.
+        assert!(!must_move_back(Some(&1), &2, &[1]));
+        assert!(must_move_back(Some(&1), &2, &[1, 2]));
+    }
+
+    #[test]
+    fn window_on_its_own_monitor_stays() {
+        assert!(!must_move_back(Some(&2), &2, &[1, 2]));
+        assert!(!must_move_back(None, &2, &[1, 2]));
+    }
+
+    #[test]
+    fn start_stops_only_when_no_window_could_be_made() {
+        assert!(start_failed(0, 1));
+        assert!(!start_failed(1, 1));
+        // Displays asleep at start: no monitor, no error. The poll makes the windows later.
+        assert!(!start_failed(0, 0));
+    }
 
     #[test]
     fn first_polled_value_is_only_a_baseline() {

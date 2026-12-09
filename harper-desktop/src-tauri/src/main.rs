@@ -57,6 +57,7 @@ pub mod highlighter;
 pub mod highlighter_service;
 pub mod lint_kind_color;
 mod llm_worker;
+mod log_text;
 mod os_broker;
 pub mod rect;
 mod suggestion_log;
@@ -230,6 +231,7 @@ pub fn run_tauri() {
                     .inspect_err(|err| error!("Unable to start highlighter: {err}"));
             }
             app.manage(highlighter_service);
+            highlighter_service::start_supervision(app.handle().clone());
 
             set_up_tray_menu(app.handle())?;
             warm_app_search_cache(app.handle().clone());
@@ -287,6 +289,8 @@ pub fn popup_debug() {
 /// Run as a highlighter process.
 /// Can configure whether to run standalone, or with a parent Tauri process
 pub fn run_highlighter(has_parent: bool) {
+    // The parent app keeps stderr in the highlighter log, which must not hold the user's text.
+    log_text::install_panic_hook();
     let client = Arc::new(StdMutex::new(Client::current_process()));
     let sync_runtime = Arc::new(
         Builder::new_current_thread()
@@ -573,6 +577,8 @@ pub fn run_highlighter(has_parent: bool) {
         }
     };
 
+    // When the parent app stopped answering, if it did.
+    let mut parent_silent_since: Option<Instant> = None;
     let refresh_config = move || {
         if !has_parent {
             return;
@@ -583,6 +589,7 @@ pub fn run_highlighter(has_parent: bool) {
             &refresh_runtime,
         ) {
             Ok(config) => {
+                parent_silent_since = None;
                 // The ignored lints may have changed in the settings window.
                 refresh_llm_worker.borrow_mut().invalidate();
                 if apply_highlighter_config(
@@ -605,8 +612,17 @@ pub fn run_highlighter(has_parent: bool) {
                 );
             }
             Err(error) => {
-                eprintln!("failed to refresh highlighter config: {error}");
-                std::process::exit(1);
+                let now = Instant::now();
+                let silent_since = *parent_silent_since.get_or_insert(now);
+                // Only the first timeout of a silence waits for the full response timeout and
+                // is reported; later refreshes fail at once while the late responses are missing.
+                if silent_since == now {
+                    eprintln!("failed to refresh highlighter config: {error}");
+                }
+                if parent_is_gone(&error, now.duration_since(silent_since)) {
+                    eprintln!("the parent app is gone; exiting highlighter");
+                    std::process::exit(1);
+                }
             }
         }
     };
@@ -839,6 +855,26 @@ fn integration_callback(
             enabled,
         });
         enabled
+    }
+}
+
+/// How long the parent app can leave the config refreshes unanswered before the highlighter takes
+/// it as hung and exits. The time does not include system sleep.
+const MAX_PARENT_SILENCE: Duration = Duration::from_secs(60);
+
+/// Whether the highlighter must exit after a failed config refresh.
+///
+/// A closed or broken protocol stream means that the parent app is gone. A timeout only means
+/// that the parent is slow, for example while the Mac wakes from sleep or while the screen is
+/// locked, so the highlighter keeps running until the parent has been silent for
+/// [`MAX_PARENT_SILENCE`].
+fn parent_is_gone(error: &ProtocolError, silent_for: Duration) -> bool {
+    match error {
+        ProtocolError::Timeout => silent_for >= MAX_PARENT_SILENCE,
+        ProtocolError::Io(_)
+        | ProtocolError::Json(_)
+        | ProtocolError::UnexpectedEof
+        | ProtocolError::UnexpectedResponse { .. } => true,
     }
 }
 
@@ -1153,5 +1189,37 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(listener.accept().is_err());
+    }
+
+    #[test]
+    fn slow_parent_is_not_gone_after_one_timeout() {
+        assert!(!parent_is_gone(&ProtocolError::Timeout, Duration::ZERO));
+        assert!(!parent_is_gone(
+            &ProtocolError::Timeout,
+            MAX_PARENT_SILENCE - Duration::from_secs(1)
+        ));
+    }
+
+    #[test]
+    fn parent_is_gone_after_a_long_silence() {
+        assert!(parent_is_gone(&ProtocolError::Timeout, MAX_PARENT_SILENCE));
+    }
+
+    #[test]
+    fn closed_or_broken_stream_means_the_parent_is_gone() {
+        assert!(parent_is_gone(
+            &ProtocolError::UnexpectedEof,
+            Duration::ZERO
+        ));
+        assert!(parent_is_gone(
+            &ProtocolError::Io(std::io::ErrorKind::BrokenPipe.into()),
+            Duration::ZERO
+        ));
+        assert!(parent_is_gone(
+            &ProtocolError::UnexpectedResponse {
+                expected: "GetDialect"
+            },
+            Duration::ZERO
+        ));
     }
 }

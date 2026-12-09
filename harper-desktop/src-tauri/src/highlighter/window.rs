@@ -28,6 +28,8 @@ pub struct Window {
     egui_state: egui_winit::State,
     painter: Painter,
     viewport_id: egui::ViewportId,
+    /// The monitor that the window was made for.
+    monitor: MonitorHandle,
 }
 
 /// Returns the monitor's position and size in the units that place a window exactly on it.
@@ -122,11 +124,29 @@ impl Window {
             egui_state,
             painter,
             viewport_id,
+            monitor,
         })
     }
 
     pub fn id(&self) -> WindowId {
         self.inner.id()
+    }
+
+    /// The monitor that the window was made for.
+    pub fn monitor(&self) -> &MonitorHandle {
+        &self.monitor
+    }
+
+    /// The monitor that the window is on now, if winit knows it.
+    pub fn current_monitor(&self) -> Option<MonitorHandle> {
+        self.inner.current_monitor()
+    }
+
+    /// Moves and sizes the window to cover the monitor it was made for again.
+    pub fn move_to_monitor(&self) {
+        let (position, size) = monitor_bounds(&self.monitor);
+        self.inner.set_outer_position(position);
+        let _ = self.inner.request_inner_size(size);
     }
 
     pub fn request_redraw(&self) {

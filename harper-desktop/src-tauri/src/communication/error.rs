@@ -9,6 +9,8 @@ pub enum ProtocolError {
     Json(#[from] serde_json::Error),
     #[error("server closed the protocol stream before responding")]
     UnexpectedEof,
+    #[error("server did not respond in time")]
+    Timeout,
     #[error("unexpected response for {expected}")]
     UnexpectedResponse { expected: &'static str },
 }

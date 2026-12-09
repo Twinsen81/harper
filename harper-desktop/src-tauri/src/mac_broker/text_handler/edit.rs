@@ -156,8 +156,12 @@ pub fn confirm_selection(
     original: &str,
 ) -> Result<(), String> {
     match selected {
+        // Only the lengths: the message goes to the highlighter log, which must not hold the
+        // user's text.
         Some(selected) if selected != original => Err(format!(
-            "selection holds {selected:?}, expected {original:?}"
+            "selection holds other text: {} chars, expected {} chars",
+            selected.chars().count(),
+            original.chars().count()
         )),
         Some(_) if !original.is_empty() => Ok(()),
         _ if prefix_confirmed => Ok(()),
