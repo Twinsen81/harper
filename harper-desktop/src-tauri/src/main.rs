@@ -57,6 +57,7 @@ pub mod highlighter;
 pub mod highlighter_service;
 pub mod lint_kind_color;
 mod llm_worker;
+mod log_text;
 mod os_broker;
 pub mod rect;
 mod suggestion_log;
@@ -287,6 +288,8 @@ pub fn popup_debug() {
 /// Run as a highlighter process.
 /// Can configure whether to run standalone, or with a parent Tauri process
 pub fn run_highlighter(has_parent: bool) {
+    // The parent app keeps stderr in the highlighter log, which must not hold the user's text.
+    log_text::install_panic_hook();
     let client = Arc::new(StdMutex::new(Client::current_process()));
     let sync_runtime = Arc::new(
         Builder::new_current_thread()

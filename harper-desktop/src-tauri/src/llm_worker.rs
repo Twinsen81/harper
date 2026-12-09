@@ -275,7 +275,11 @@ impl LlmWorker {
                     .await
                     .map_err(|error| format!("{error:#}"));
                 if let Err(error) = &result {
-                    eprintln!("LLM check failed: {error}");
+                    // The error can quote the LLM answer, which holds the user's text.
+                    eprintln!(
+                        "LLM check failed: {}",
+                        crate::log_text::without_quoted_text(error)
+                    );
                     *retry_after.lock().unwrap() = Some(Instant::now() + RETRY_DELAY);
                     failures.fetch_add(1, Ordering::SeqCst);
                 }
