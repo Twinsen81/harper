@@ -395,6 +395,15 @@ mod tests {
             client.get_dialect().await,
             Err(ProtocolError::Timeout)
         ));
+
+        // While the dialect response is missing, a request fails at once and is not sent.
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            client.get_debounce_ms().await,
+            Err(ProtocolError::Timeout)
+        ));
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+
         assert!(matches!(
             server.receive_request().await.unwrap(),
             Some(Request::GetDialect)
@@ -406,6 +415,15 @@ mod tests {
 
         assert_eq!(debounce_ms.unwrap(), 250);
         assert!(matches!(request.unwrap(), Some(Request::GetDebounceMs)));
+        // The request that failed at once was never sent.
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                server.receive_request()
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]

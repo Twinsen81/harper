@@ -15,6 +15,9 @@ use crate::config::LlmSettings;
 /// How long the client waits for the response to one request.
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a request waits for late responses before it gives up without being sent.
+const CATCH_UP_WAIT: Duration = Duration::from_millis(50);
+
 /// Highlighter-side protocol endpoint for requesting state from the Tauri server over async I/O.
 pub struct Client<R, W> {
     reader: BufReader<R>,
@@ -235,38 +238,66 @@ where
     /// A parent that does not answer in time is not an error that ends the highlighter: the
     /// parent can be slow for some seconds, for example while the Mac wakes from sleep. The
     /// request then fails with [`ProtocolError::Timeout`], and its response is skipped when it
-    /// arrives later, so that the next request gets its own response.
+    /// arrives later. Until all late responses have arrived, requests fail at once with
+    /// [`ProtocolError::Timeout`] and are not sent, so a slow parent blocks the caller for at
+    /// most [`CATCH_UP_WAIT`] per request, not for the full response timeout each time.
     async fn send_request(&mut self, request: Request) -> Result<Response, ProtocolError> {
+        if !self.catch_up().await? {
+            return Err(ProtocolError::Timeout);
+        }
+
         write_message(&mut self.writer, &request).await?;
 
-        let deadline = Instant::now() + self.response_timeout;
-        loop {
-            // `read_until` keeps the bytes it read when the timeout drops it.
-            let read = timeout_at(
-                deadline,
-                self.reader.read_until(b'\n', &mut self.partial_line),
-            )
-            .await;
-            let Ok(bytes_read) = read else {
+        match self
+            .read_line_until(Instant::now() + self.response_timeout)
+            .await?
+        {
+            Some(line) => Ok(serde_json::from_slice(&line)?),
+            None => {
                 self.late_responses += 1;
-                return Err(ProtocolError::Timeout);
-            };
-            if bytes_read? == 0 {
-                return Err(ProtocolError::UnexpectedEof);
+                Err(ProtocolError::Timeout)
             }
-            if !self.partial_line.ends_with(b"\n") {
-                // The stream ended inside a line.
-                return Err(ProtocolError::UnexpectedEof);
-            }
-
-            let line = std::mem::take(&mut self.partial_line);
-            if self.late_responses > 0 {
-                self.late_responses -= 1;
-                continue;
-            }
-
-            return Ok(serde_json::from_slice(&line)?);
         }
+    }
+
+    /// Reads and drops the late responses that have arrived. Returns whether no response is
+    /// missing now.
+    async fn catch_up(&mut self) -> Result<bool, ProtocolError> {
+        if self.late_responses == 0 {
+            return Ok(true);
+        }
+
+        let deadline = Instant::now() + CATCH_UP_WAIT;
+        while self.late_responses > 0 {
+            if self.read_line_until(deadline).await?.is_none() {
+                return Ok(false);
+            }
+            self.late_responses -= 1;
+        }
+
+        Ok(true)
+    }
+
+    /// Reads one whole response line, or returns `None` at `deadline`.
+    async fn read_line_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<Vec<u8>>, ProtocolError> {
+        // `read_until` keeps the bytes it read when the timeout drops it.
+        let Ok(bytes_read) = timeout_at(
+            deadline,
+            self.reader.read_until(b'\n', &mut self.partial_line),
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        if bytes_read? == 0 || !self.partial_line.ends_with(b"\n") {
+            // The stream ended, maybe inside a line.
+            return Err(ProtocolError::UnexpectedEof);
+        }
+
+        Ok(Some(std::mem::take(&mut self.partial_line)))
     }
 }
 
