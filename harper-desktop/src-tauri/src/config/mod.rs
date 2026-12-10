@@ -9,7 +9,7 @@ pub use error::Error;
 use harper_core::{
     Dialect, IgnoredLints,
     linting::{FlatConfig, LintGroup},
-    spell::{FstDictionary, MergedDictionary, MutableDictionary},
+    spell::{Dictionary, FstDictionary, MergedDictionary, MutableDictionary},
 };
 use harper_dictionary_wordlist::{load_dict, save_dict};
 pub use integration::Integration;
@@ -199,6 +199,24 @@ impl Config {
             }
         }
         Arc::new(dictionary)
+    }
+
+    /// PROTOTYPE: the LLM settings with the words of the user dictionary, so that the LLM
+    /// check keeps them unchanged (see [`harper_llm::LlmConfig::user_words`]).
+    pub fn llm_settings(&self) -> LlmSettings {
+        let mut settings = self.llm.clone();
+        settings.check.user_words = self.llm_user_words();
+        settings
+    }
+
+    /// The words of the user dictionary in lowercase, for [`harper_llm::LlmConfig::user_words`].
+    pub fn llm_user_words(&self) -> Arc<std::collections::BTreeSet<String>> {
+        Arc::new(
+            self.mutable_dictionary
+                .words_iter()
+                .map(|word| word.iter().collect::<String>().to_lowercase())
+                .collect(),
+        )
     }
 
     /// Rebuild from enabled packs so removed rules cannot remain active. Explicit rule settings win.
@@ -550,6 +568,22 @@ mod tests {
 
         assert_eq!(deserialized.llm, super::LlmSettings::default());
         assert!(!deserialized.llm.check.enabled);
+    }
+
+    #[test]
+    fn llm_settings_have_the_user_dictionary_words_in_lowercase() {
+        let mut config = Config::new();
+        config
+            .mutable_dictionary
+            .append_word_str("Zorblax", harper_core::DictWordMetadata::default());
+
+        let settings = config.llm_settings();
+
+        assert_eq!(
+            settings.check.user_words.iter().collect::<Vec<_>>(),
+            ["zorblax"]
+        );
+        assert!(config.llm.check.user_words.is_empty());
     }
 
     #[test]

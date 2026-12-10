@@ -329,7 +329,7 @@ pub fn run_highlighter(has_parent: bool) {
         auto_enable_new_apps: startup_config.auto_enable_new_apps,
     }));
     let debounce_ms = Rc::new(RefCell::new(startup_config.debounce_ms));
-    let llm_settings = Rc::new(RefCell::new(startup_config.llm.clone()));
+    let llm_settings = Rc::new(RefCell::new(startup_config.llm_settings()));
 
     // PROTOTYPE: the suggestion log. It writes nothing while its setting is off.
     let suggestion_log =
@@ -419,6 +419,7 @@ pub fn run_highlighter(has_parent: bool) {
     let dictionary_linter = linter.clone();
     let dictionary_merged = dictionary.clone();
     let dictionary_debounce_state = lint_debounce_state.clone();
+    let dictionary_llm_settings = llm_settings.clone();
 
     let disable_client = client.clone();
     let disable_runtime = sync_runtime.clone();
@@ -544,6 +545,7 @@ pub fn run_highlighter(has_parent: bool) {
             &mut dictionary_linter.borrow_mut(),
             &mut dictionary_merged.borrow_mut(),
             &mut dictionary_debounce_state.borrow_mut(),
+            &mut dictionary_llm_settings.borrow_mut(),
         );
 
         if let Err(error) = dictionary_runtime.block_on(
@@ -848,13 +850,15 @@ fn harper_lints(
 
 /// Adds `word` to the user dictionary and builds the linter and the dictionary again with it.
 /// The debounce cache is invalidated, so the unchanged text is linted again at once and the
-/// underline of the word goes away without an edit.
+/// underline of the word goes away without an edit. The LLM check gets the word too, so it
+/// checks the sentences with the word again and keeps the word unchanged.
 fn add_word_to_dictionary(
     word: &str,
     config: &mut Config,
     linter: &mut LintGroup,
     dictionary: &mut Arc<MergedDictionary>,
     debounce_state: &mut DebounceState,
+    llm_settings: &mut LlmSettings,
 ) {
     config
         .mutable_dictionary
@@ -862,6 +866,7 @@ fn add_word_to_dictionary(
     config.lint_config = linter.config.clone();
     *linter = config.create_linter();
     *dictionary = config.create_dictionary();
+    llm_settings.check.user_words = config.llm_user_words();
     debounce_state.invalidate();
 }
 
@@ -1076,7 +1081,7 @@ fn apply_highlighter_config(
         Err(error) => eprintln!("failed to update integrations: {error}"),
     }
     *debounce_ms.borrow_mut() = config.debounce_ms;
-    *llm_settings.borrow_mut() = config.llm.clone();
+    *llm_settings.borrow_mut() = config.llm_settings();
     *snapshot.borrow_mut() = config;
     changed
 }
@@ -1200,15 +1205,18 @@ mod tests {
         // The unchanged text keeps the cached lints.
         assert_eq!(linted_words(TEXT, &state.poll(TEXT)), words);
 
+        let mut llm_settings = LlmSettings::default();
         add_word_to_dictionary(
             "Zorblax",
             &mut state.config,
             &mut state.linter,
             &mut state.dictionary,
             &mut state.debounce_state,
+            &mut llm_settings,
         );
 
         assert_eq!(linted_words(TEXT, &state.poll(TEXT)), other_words());
+        assert!(llm_settings.check.user_words.contains("zorblax"));
     }
 
     #[test]
