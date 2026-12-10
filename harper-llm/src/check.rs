@@ -8,7 +8,7 @@ use harper_core::Dialect;
 use serde_json::Value;
 
 use crate::LlmConfig;
-use crate::diff::{anchor_insertion, to_hunks, tokenize};
+use crate::diff::{Hunk, anchor_insertion, apply_hunks, to_hunks, tokenize};
 use crate::guards::{Rejection, guard_fix, says_no_error};
 use crate::mask::{Masked, mask, unmask};
 use crate::prompt::request_body;
@@ -123,6 +123,95 @@ pub fn evaluate(original: &str, masked: &Masked, fix: &Fix, max_edit_ratio: f64)
         return Outcome::Rejected(rejection);
     }
 
+    let changes: Vec<Change> = fix
+        .changes
+        .iter()
+        .map(|change| Change {
+            old: unmask_part(&change.old, &masked.originals),
+            new: unmask_part(&change.new, &masked.originals),
+            ..change.clone()
+        })
+        .collect();
+    let fixes = explained_fixes(original, hunks, &changes, &fix.kind, fix.why.trim());
+
+    if fixes.is_empty() {
+        Outcome::Correct
+    } else {
+        Outcome::Fixed(fixes)
+    }
+}
+
+/// The text after `fixes` (with offsets into `text`).
+pub fn apply_fixes(text: &str, fixes: &[SentenceFix]) -> String {
+    let hunks: Vec<Hunk> = fixes
+        .iter()
+        .map(|fix| Hunk {
+            start: fix.start,
+            end: fix.end,
+            replacement: fix.replacement.clone(),
+        })
+        .collect();
+    apply_hunks(text, &hunks)
+}
+
+/// Joins the fixes of two checks of one sentence: `first` are the fixes of `original`,
+/// `second` the fixes of the sentence after `first`. Each fix of the result keeps the reason
+/// of the change it comes from.
+///
+/// Returns `None` when the joined change does not pass the guards: then only `first` counts.
+pub fn combine(
+    original: &str,
+    first: &[SentenceFix],
+    second: &[SentenceFix],
+    max_edit_ratio: f64,
+) -> Option<Outcome> {
+    let corrected = apply_fixes(original, first);
+    let fixed = apply_fixes(&corrected, second);
+    let hunks = to_hunks(original, &fixed);
+    if hunks.is_empty() {
+        return Some(Outcome::Correct);
+    }
+    if guard_fix(original, &fixed, &hunks, max_edit_ratio).is_some() {
+        return None;
+    }
+
+    let as_changes = |text: &str, fixes: &[SentenceFix]| -> Vec<Change> {
+        let chars: Vec<char> = text.chars().collect();
+        fixes
+            .iter()
+            .filter(|fix| fix.end <= chars.len())
+            .map(|fix| Change {
+                old: chars[fix.start..fix.end].iter().collect(),
+                new: fix.replacement.clone(),
+                kind: fix.kind.clone(),
+                why: fix.why.clone(),
+            })
+            .collect()
+    };
+    let changes = [as_changes(original, first), as_changes(&corrected, second)].concat();
+    let kind = first
+        .first()
+        .map(|fix| fix.kind.as_str())
+        .unwrap_or_default();
+    let fixes = explained_fixes(original, hunks, &changes, kind, "");
+
+    Some(if fixes.is_empty() {
+        Outcome::Correct
+    } else {
+        Outcome::Fixed(fixes)
+    })
+}
+
+/// Turns the diff hunks of `original` into fixes, each with the kind and the reason of the
+/// change that it belongs to (see [`change_of`]). A hunk without a change gets `kind`, and
+/// `why` only when it is the only hunk.
+fn explained_fixes(
+    original: &str,
+    hunks: Vec<Hunk>,
+    changes: &[Change],
+    kind: &str,
+    why: &str,
+) -> Vec<SentenceFix> {
     let original_chars: Vec<char> = original.chars().collect();
     // The text that each hunk replaces before `anchor_insertion` adds a word to it: the
     // model's change does not always contain that word.
@@ -135,32 +224,23 @@ pub fn evaluate(original: &str, masked: &Masked, fix: &Fix, max_edit_ratio: f64)
         })
         .filter(|(_, hunk)| hunk.start < hunk.end)
         .collect();
-    let changes: Vec<Change> = fix
-        .changes
-        .iter()
-        .map(|change| Change {
-            old: unmask_part(&change.old, &masked.originals),
-            new: unmask_part(&change.new, &masked.originals),
-            ..change.clone()
-        })
-        .collect();
     let only_one = hunks.len() == 1;
 
-    let fixes: Vec<SentenceFix> = hunks
+    hunks
         .into_iter()
         .map(|((raw_old, raw_new), hunk)| {
             let old: String = original_chars[hunk.start..hunk.end].iter().collect();
-            let change = change_of(&raw_old, &raw_new, &changes)
-                .or_else(|| change_of(&old, &hunk.replacement, &changes));
+            let change = change_of(&raw_old, &raw_new, changes)
+                .or_else(|| change_of(&old, &hunk.replacement, changes));
             let (kind, why) = match change {
                 Some(change) => (
-                    non_empty_or(&change.kind, &fix.kind),
-                    non_empty_or(change.why.trim(), fix.why.trim()),
+                    non_empty_or(&change.kind, kind),
+                    non_empty_or(change.why.trim(), why),
                 ),
                 // The reason of the sentence surely belongs to its only change. With more
                 // changes, it can be the reason of another change.
-                None if only_one => (fix.kind.clone(), fix.why.trim().to_owned()),
-                None => (fix.kind.clone(), String::new()),
+                None if only_one => (kind.to_owned(), why.to_owned()),
+                None => (kind.to_owned(), String::new()),
             };
             SentenceFix {
                 start: hunk.start,
@@ -170,13 +250,7 @@ pub fn evaluate(original: &str, masked: &Masked, fix: &Fix, max_edit_ratio: f64)
                 why,
             }
         })
-        .collect();
-
-    if fixes.is_empty() {
-        Outcome::Correct
-    } else {
-        Outcome::Fixed(fixes)
-    }
+        .collect()
 }
 
 fn non_empty_or(value: &str, fallback: &str) -> String {
@@ -369,6 +443,48 @@ mod tests {
             }),
         );
         assert_eq!(reasons[0].2, "Spelling of before.");
+    }
+
+    #[test]
+    fn combine_keeps_the_reasons_of_both_checks() {
+        let fix = |start, end, replacement: &str, why: &str| SentenceFix {
+            start,
+            end,
+            replacement: replacement.to_owned(),
+            kind: "grammar".to_owned(),
+            why: why.to_owned(),
+        };
+        let original = "We was ready and she go home.";
+        let first = [fix(3, 6, "were", "Plural subject.")];
+        // Offsets in "We were ready and she go home."
+        let second = [fix(22, 24, "went", "Past tense.")];
+
+        let Some(Outcome::Fixed(fixes)) = combine(original, &first, &second, 0.35) else {
+            panic!();
+        };
+
+        assert_eq!(
+            apply_fixes(original, &fixes),
+            "We were ready and she went home."
+        );
+        let reasons: Vec<&str> = fixes.iter().map(|fix| fix.why.as_str()).collect();
+        assert_eq!(reasons, ["Plural subject.", "Past tense."]);
+    }
+
+    #[test]
+    fn combine_rejects_a_joined_change_that_is_too_large() {
+        let fix = |start, end, replacement: &str| SentenceFix {
+            start,
+            end,
+            replacement: replacement.to_owned(),
+            kind: "grammar".to_owned(),
+            why: String::new(),
+        };
+        let original = "One two three four five six.";
+        let first = [fix(0, 3, "Uno")];
+        let second = [fix(4, 13, "dos tres"), fix(14, 18, "cuatro")];
+
+        assert_eq!(combine(original, &first, &second, 0.35), None);
     }
 
     #[test]

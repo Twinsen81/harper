@@ -38,6 +38,10 @@ pub struct LlmConfig {
     /// on Margin's fixtures from 71% to 16%, because the model often answered with an
     /// empty list. The answer parser accepts JSON inside other text without the schema.
     pub structured_output: bool,
+    /// Sends each sentence that the model fixed once more, as corrected, and adds the fixes
+    /// of this second check. The model often finds only some errors of a sentence in one
+    /// answer (for example a word order error, but not the misspelled word next to it).
+    pub second_pass: bool,
 }
 
 impl Default for LlmConfig {
@@ -54,6 +58,7 @@ impl Default for LlmConfig {
             complete_sentences_only: true,
             max_edit_ratio: 0.35,
             structured_output: false,
+            second_pass: true,
         }
     }
 }
@@ -72,6 +77,7 @@ mod tests {
         assert_eq!(config.model, "google/gemma-4-26b-a4b");
         assert_eq!(config.batch_size, 8);
         assert_eq!(config.reasoning_effort, "none");
+        assert!(config.second_pass);
     }
 
     #[test]
