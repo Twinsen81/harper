@@ -13,8 +13,11 @@ use crate::args::{Args, Command};
 use crate::communication::{Client, ProtocolError};
 use crate::config::{Config, Integration, LlmSettings, OnboardingState};
 use crate::debounce::{DebounceState, DebounceStatus};
-use crate::fix_all::{Choice, LlmState, VisibleLint, choose_fixes, line_edits};
-use crate::highlighter::PendingFixAll;
+use crate::fix_all::{
+    Choice, LlmOnlyEdits, LlmState, VisibleLint, choose_fixes, line_edits, llm_only_fixes,
+};
+use crate::highlighter::{LlmOnlyHooks, PendingFixAll, PendingLlmOnlyPreview};
+use crate::llm_only::{LintMode, lint_mode, mode_change_message};
 use crate::llm_worker::{EditorLlmCheck, LlmWorker, drop_user_dictionary_words, merge_llm_lints};
 use crate::suggestion_log::{Observation, SuggestionLog, Tracker, UserAction};
 use crate::typing_hold::TypingHold;
@@ -29,7 +32,7 @@ use std::collections::BTreeMap;
 use std::io::stderr;
 use std::time::{Duration, Instant};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{Arc, Mutex as StdMutex, RwLock},
 };
@@ -56,6 +59,7 @@ mod fix_all;
 pub mod highlighter;
 pub mod highlighter_service;
 pub mod lint_kind_color;
+mod llm_only;
 mod llm_worker;
 mod log_text;
 mod os_broker;
@@ -281,6 +285,7 @@ pub fn popup_debug() {
         || {},
         |_, _| Box::new(|| Some(Vec::new())),
         |_| {},
+        LlmOnlyHooks::inactive(),
     )
     .unwrap();
     highlighter.run_window_for_each_monitor().unwrap();
@@ -398,6 +403,9 @@ pub fn run_highlighter(has_parent: bool) {
     let lint_log = suggestion_log.clone();
     let lint_hidden = hidden_llm_lints.clone();
     let mut typing_hold = TypingHold::default();
+    // PROTOTYPE: the mode of the last lint. Only `lint_text` changes it.
+    let current_mode = Rc::new(Cell::new(None::<LintMode>));
+    let lint_mode_cell = current_mode.clone();
 
     let ignore_client = client.clone();
     let ignore_runtime = sync_runtime.clone();
@@ -451,27 +459,44 @@ pub fn run_highlighter(has_parent: bool) {
             Document::new_markdown_default(text, &*dictionary)
         };
 
-        let mut organized_lints = harper_lints(
-            text,
-            *lint_debounce_ms.borrow(),
-            &mut lint_debounce_state.borrow_mut(),
-            &mut lint_linter.borrow_mut(),
-            &lint_ignored_lints.borrow(),
-            make_document,
-        );
+        // PROTOTYPE: the LLM-only mode (see `llm_only`). A mode change is logged once.
+        let mode = {
+            let settings = lint_llm_settings.borrow();
+            let reachable = lint_llm_worker.borrow().is_reachable();
+            let mode = lint_mode(&settings, reachable);
+            if let Some(message) =
+                mode_change_message(lint_mode_cell.get(), mode, &settings, reachable)
+            {
+                eprintln!("{message}");
+            }
+            mode
+        };
+        lint_mode_cell.set(Some(mode));
+        lint_log.set_mode(mode);
 
-        // PROTOTYPE: the LLM lints are added after the debounce step, so they never wait
-        // for Harper's debounce delay and are never stored in the debounce cache.
-        let llm_lints = lint_llm_worker.borrow_mut().lints(
-            &lint_llm_settings.borrow(),
-            lint_snapshot.borrow().dialect,
-            text,
-            &lint_ignored_lints.borrow(),
-            make_document,
-        );
-        let hidden = add_llm_lints(
-            &mut organized_lints,
-            llm_lints,
+        let (mut organized_lints, hidden) = lints_for_mode(
+            mode,
+            || {
+                harper_lints(
+                    text,
+                    *lint_debounce_ms.borrow(),
+                    &mut lint_debounce_state.borrow_mut(),
+                    &mut lint_linter.borrow_mut(),
+                    &lint_ignored_lints.borrow(),
+                    make_document,
+                )
+            },
+            // PROTOTYPE: the LLM lints are added after the debounce step, so they never wait
+            // for Harper's debounce delay and are never stored in the debounce cache.
+            || {
+                lint_llm_worker.borrow_mut().lints(
+                    &lint_llm_settings.borrow(),
+                    lint_snapshot.borrow().dialect,
+                    text,
+                    &lint_ignored_lints.borrow(),
+                    make_document,
+                )
+            },
             text,
             &lint_snapshot.borrow().mutable_dictionary,
         );
@@ -660,6 +685,77 @@ pub fn run_highlighter(has_parent: bool) {
         })
     };
 
+    // PROTOTYPE: the popup of the LLM-only mode. Each poll uses the latest LLM results for the
+    // text and does not wait for the sentences that the LLM has not checked yet.
+    let preview_llm_settings = llm_settings.clone();
+    let preview_llm_worker = llm_worker.clone();
+    let preview_snapshot = config_snapshot.clone();
+    let preview_dictionary = dictionary.clone();
+    let preview_ignored_lints = ignored_lints.clone();
+    let start_llm_only_preview = move |text: &str,
+                                       visible: Vec<VisibleLint>|
+          -> PendingLlmOnlyPreview {
+        let mut check = preview_llm_worker.borrow().start_fix_all();
+        let text = text.to_owned();
+        let settings = preview_llm_settings.clone();
+        let worker = preview_llm_worker.clone();
+        let snapshot = preview_snapshot.clone();
+        let dictionary = preview_dictionary.clone();
+        let ignored_lints = preview_ignored_lints.clone();
+        // The LLM lints of the last available state. They stay fixed when the LLM stops
+        // being available.
+        let mut last_llm_lints: Vec<VisibleLint> = Vec::new();
+        let mut sent = false;
+
+        Box::new(move || {
+            let settings = settings.borrow();
+            let dialect = snapshot.borrow().dialect;
+            let llm = worker.borrow().fix_all_state(
+                &mut check,
+                &settings,
+                dialect,
+                &ignored_lints.borrow(),
+                || Document::new_markdown_default(&text, &*dictionary.borrow()),
+            )?;
+            let llm =
+                without_user_dictionary_words(llm, &text, &snapshot.borrow().mutable_dictionary);
+
+            let fixes = match &llm {
+                LlmState::Available { lints, .. } => {
+                    last_llm_lints = lints
+                        .iter()
+                        .map(|lint| VisibleLint {
+                            rule_name: harper_llm::LLM_ORIGIN_TAG.to_owned(),
+                            lint: lint.clone(),
+                        })
+                        .collect();
+                    llm_only_fixes(&text, &visible, &llm)
+                }
+                LlmState::Unavailable => {
+                    let known: Vec<VisibleLint> =
+                        visible.iter().chain(&last_llm_lints).cloned().collect();
+                    llm_only_fixes(&text, &known, &llm)
+                }
+            };
+            // The user waits for the other sentences now: check them at once.
+            if !sent && !fixes.missing.is_empty() {
+                worker
+                    .borrow()
+                    .check_now(&settings, dialect, fixes.missing.clone());
+                sent = true;
+            }
+
+            Some(LlmOnlyEdits {
+                edits: line_edits(&text, &fixes.fixes),
+                checking: fixes.missing.len(),
+            })
+        })
+    };
+    let llm_only_hooks = LlmOnlyHooks {
+        is_active: Box::new(move || current_mode.get() == Some(LintMode::LlmOnly)),
+        start_preview: Box::new(start_llm_only_preview),
+    };
+
     // PROTOTYPE: the popup actions for the suggestion log.
     let report_action = move |action: &UserAction| {
         if action_log.is_enabled() {
@@ -678,6 +774,7 @@ pub fn run_highlighter(has_parent: bool) {
         open_settings,
         start_fix_all,
         report_action,
+        llm_only_hooks,
     )
     .and_then(Highlighter::run_window_for_each_monitor)
     {
@@ -800,6 +897,24 @@ fn add_llm_lints(
 ) -> Vec<Lint> {
     let llm_lints = drop_user_dictionary_words(llm_lints, text, user_dictionary);
     merge_llm_lints(organized_lints, llm_lints)
+}
+
+/// PROTOTYPE: the lints of `text` in `mode`, and the LLM lints that a Harper lint hides. In the
+/// LLM-only mode, `rule_lints` (Harper's rules) does not run, so only the LLM lints of
+/// `llm_lints` are shown, without the lints on user dictionary words.
+fn lints_for_mode(
+    mode: LintMode,
+    rule_lints: impl FnOnce() -> BTreeMap<String, Vec<Lint>>,
+    llm_lints: impl FnOnce() -> Vec<Lint>,
+    text: &str,
+    user_dictionary: &MutableDictionary,
+) -> (BTreeMap<String, Vec<Lint>>, Vec<Lint>) {
+    let mut organized_lints = match mode {
+        LintMode::Rules => rule_lints(),
+        LintMode::LlmOnly => BTreeMap::new(),
+    };
+    let hidden = add_llm_lints(&mut organized_lints, llm_lints(), text, user_dictionary);
+    (organized_lints, hidden)
 }
 
 /// PROTOTYPE: removes the LLM lints on user dictionary words for "Fix all", like
@@ -1137,6 +1252,81 @@ mod tests {
         );
 
         assert_eq!(linted_words(text, &organized_lints), ["the"]);
+    }
+
+    /// LLM lints on "Zorblax", "at" and "stand" of `MODE_TEXT`.
+    const MODE_TEXT: &str = "I met Zorblax at a apple stand.";
+
+    fn mode_llm_lints() -> Vec<Lint> {
+        [(6, 13), (14, 16), (25, 30)]
+            .into_iter()
+            .map(|(start, end)| Lint {
+                span: harper_core::Span::new(start, end),
+                ..Lint::default()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn llm_only_mode_shows_only_llm_lints_and_runs_no_rules() {
+        let (lints, hidden) = lints_for_mode(
+            LintMode::LlmOnly,
+            || panic!("Harper's rules must not run"),
+            mode_llm_lints,
+            MODE_TEXT,
+            &MutableDictionary::new(),
+        );
+
+        assert_eq!(
+            lints.keys().collect::<Vec<_>>(),
+            [harper_llm::LLM_ORIGIN_TAG]
+        );
+        assert_eq!(linted_words(MODE_TEXT, &lints), ["Zorblax", "at", "stand"]);
+        assert!(hidden.is_empty());
+    }
+
+    #[test]
+    fn llm_only_mode_drops_lints_on_user_dictionary_words() {
+        let mut user_dictionary = MutableDictionary::new();
+        user_dictionary.append_word_str("Zorblax", DictWordMetadata::default());
+
+        let (lints, _) = lints_for_mode(
+            LintMode::LlmOnly,
+            || panic!("Harper's rules must not run"),
+            mode_llm_lints,
+            MODE_TEXT,
+            &user_dictionary,
+        );
+
+        assert_eq!(linted_words(MODE_TEXT, &lints), ["at", "stand"]);
+    }
+
+    #[test]
+    fn rules_mode_merges_the_llm_lints_into_harper_lints_as_before() {
+        let mut state = LintState::new();
+        let rule_lints = state.poll_until_linted(MODE_TEXT);
+        let mut expected = rule_lints.clone();
+        let expected_hidden = add_llm_lints(
+            &mut expected,
+            mode_llm_lints(),
+            MODE_TEXT,
+            &MutableDictionary::new(),
+        );
+
+        let (lints, hidden) = lints_for_mode(
+            LintMode::Rules,
+            || rule_lints,
+            mode_llm_lints,
+            MODE_TEXT,
+            &MutableDictionary::new(),
+        );
+
+        assert_eq!(lints, expected);
+        assert_eq!(hidden, expected_hidden);
+        assert!(
+            !hidden.is_empty(),
+            "Harper's lint on Zorblax hides the LLM lint"
+        );
     }
 
     #[test]

@@ -131,6 +131,60 @@ pub fn choose_fixes(text: &str, visible: &[VisibleLint], llm: &LlmState) -> Choi
     Choice::Ready(resolve_overlaps(text, candidates))
 }
 
+/// PROTOTYPE: the fixes of the popup in the LLM-only mode (see [`crate::llm_only`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlmOnlyFixes {
+    /// All fixes of the checked sentences, sorted by position, without overlaps.
+    pub fixes: Vec<TextEdit>,
+    /// The sentences that the LLM has not checked yet.
+    pub missing: Vec<String>,
+}
+
+/// PROTOTYPE: the edits of the popup in the LLM-only mode, and the number of sentences that
+/// the LLM still checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LlmOnlyEdits {
+    pub edits: Vec<LineEdit>,
+    pub checking: usize,
+}
+
+/// PROTOTYPE: chooses the fixes of the popup in the LLM-only mode. Unlike [`choose_fixes`], it
+/// does not wait for the sentences that the LLM has not checked yet: it takes the fixes that
+/// are ready and returns the other sentences in [`LlmOnlyFixes::missing`].
+///
+/// The fixes are all LLM fixes with exactly one suggestion: the LLM lints of `llm` and the
+/// visible LLM lints. When the LLM is not available, only the visible LLM lints are fixed.
+pub fn llm_only_fixes(text: &str, visible: &[VisibleLint], llm: &LlmState) -> LlmOnlyFixes {
+    let visible = visible
+        .iter()
+        .filter(|visible| visible.rule_name == LLM_ORIGIN_TAG)
+        .map(|visible| &visible.lint);
+    let (lints, missing): (Vec<&Lint>, Vec<String>) = match llm {
+        LlmState::Unavailable => (visible.collect(), Vec::new()),
+        LlmState::Available { sentences, lints } => (
+            lints.iter().chain(visible).collect(),
+            sentences.iter().filter(|sentence| !sentence.checked).fold(
+                Vec::new(),
+                |mut missing, sentence| {
+                    if !missing.contains(&sentence.text) {
+                        missing.push(sentence.text.clone());
+                    }
+                    missing
+                },
+            ),
+        ),
+    };
+    let candidates = lints
+        .into_iter()
+        .filter_map(|lint| Candidate::single_suggestion(lint, true))
+        .collect();
+
+    LlmOnlyFixes {
+        fixes: resolve_overlaps(text, candidates),
+        missing,
+    }
+}
+
 /// Combines the sorted fixes of each line into one edit. The text between two fixes of a line
 /// is kept in the combined replacement.
 pub fn line_edits(text: &str, fixes: &[TextEdit]) -> Vec<LineEdit> {
@@ -1214,6 +1268,87 @@ mod tests {
                 inserted("went"),
                 same(".")
             ]]
+        );
+    }
+
+    const TWO_SENTENCES: &str = "Yesterday I goed home. Then we eated dinner together.";
+
+    /// The two sentences of [`TWO_SENTENCES`], the second one `checked` or not.
+    fn two_sentences(second_checked: bool) -> Vec<LlmSentence> {
+        let first = "Yesterday I goed home.";
+        let second = "Then we eated dinner together.";
+        vec![
+            LlmSentence {
+                span: span_of(TWO_SENTENCES, first, 0),
+                text: first.to_owned(),
+                checked: true,
+            },
+            LlmSentence {
+                span: span_of(TWO_SENTENCES, second, 0),
+                text: second.to_owned(),
+                checked: second_checked,
+            },
+        ]
+    }
+
+    #[test]
+    fn llm_only_fixes_take_all_ready_fixes_without_waiting() {
+        let goed = span_of(TWO_SENTENCES, "goed", 0);
+        let llm_state = LlmState::Available {
+            sentences: two_sentences(false),
+            lints: vec![llm(goed, "went")],
+        };
+
+        let fixes = llm_only_fixes(TWO_SENTENCES, &[visible_llm(goed, "went")], &llm_state);
+
+        assert_eq!(fixes.fixes, [edit(goed, "went")]);
+        assert_eq!(fixes.missing, ["Then we eated dinner together."]);
+    }
+
+    #[test]
+    fn llm_only_fixes_include_fixes_that_arrived_after_the_click() {
+        let goed = span_of(TWO_SENTENCES, "goed", 0);
+        let eated = span_of(TWO_SENTENCES, "eated", 0);
+        let llm_state = LlmState::Available {
+            sentences: two_sentences(true),
+            lints: vec![llm(goed, "went"), llm(eated, "ate")],
+        };
+
+        let fixes = llm_only_fixes(TWO_SENTENCES, &[visible_llm(goed, "went")], &llm_state);
+
+        assert_eq!(fixes.fixes, [edit(goed, "went"), edit(eated, "ate")]);
+        assert!(fixes.missing.is_empty());
+        assert_eq!(
+            apply_all(TWO_SENTENCES, &fixes.fixes),
+            "Yesterday I went home. Then we ate dinner together."
+        );
+    }
+
+    #[test]
+    fn llm_only_fixes_without_the_llm_fix_the_visible_llm_lints() {
+        let goed = span_of(TWO_SENTENCES, "goed", 0);
+        let visible = [
+            visible_llm(goed, "went"),
+            harper(span_of(TWO_SENTENCES, "eated", 0), vec![replace("ate")]),
+        ];
+
+        let fixes = llm_only_fixes(TWO_SENTENCES, &visible, &LlmState::Unavailable);
+
+        assert_eq!(fixes.fixes, [edit(goed, "went")]);
+        assert!(fixes.missing.is_empty());
+    }
+
+    #[test]
+    fn llm_only_fixes_skip_lints_with_several_suggestions() {
+        let goed = span_of(TWO_SENTENCES, "goed", 0);
+        let llm_state = LlmState::Available {
+            sentences: two_sentences(true),
+            lints: vec![lint(goed, vec![replace("went"), replace("go")])],
+        };
+
+        assert_eq!(
+            llm_only_fixes(TWO_SENTENCES, &[], &llm_state),
+            LlmOnlyFixes::default()
         );
     }
 }

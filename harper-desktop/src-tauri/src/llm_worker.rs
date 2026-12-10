@@ -11,7 +11,7 @@
 //! lints change, so most frames do not build a [`Document`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,8 @@ pub struct LlmWorker {
     retry_after: Arc<Mutex<Option<Instant>>>,
     /// The number of failed requests since the start.
     failures: Arc<AtomicU64>,
+    /// PROTOTYPE: the last finished request failed (see [`Self::is_reachable`]).
+    last_failed: Arc<AtomicBool>,
     /// The log of the `llm_check` events. Only the highlighter has one.
     log: Option<SuggestionLog>,
 }
@@ -96,8 +98,15 @@ impl LlmWorker {
             ignored_epoch: 0,
             retry_after: Default::default(),
             failures: Default::default(),
+            last_failed: Default::default(),
             log: None,
         }
+    }
+
+    /// PROTOTYPE: whether the LLM server answered the last finished request. It is `true`
+    /// before the first request.
+    pub fn is_reachable(&self) -> bool {
+        !self.last_failed.load(Ordering::SeqCst)
     }
 
     /// Writes one `llm_check` event per checked sentence to `log` while the log is enabled.
@@ -263,6 +272,7 @@ impl LlmWorker {
         let checker = self.checker.clone();
         let retry_after = self.retry_after.clone();
         let failures = self.failures.clone();
+        let last_failed = self.last_failed.clone();
         let config = config.clone();
         let log = self.log.clone();
 
@@ -283,6 +293,7 @@ impl LlmWorker {
                     *retry_after.lock().unwrap() = Some(Instant::now() + RETRY_DELAY);
                     failures.fetch_add(1, Ordering::SeqCst);
                 }
+                last_failed.store(result.is_err(), Ordering::SeqCst);
                 // PROTOTYPE: the time includes the wait for the request slot of the checker.
                 if let Some(log) = log.as_ref().filter(|log| log.is_enabled()) {
                     log.write(llm_check_events(&batch, &result, started.elapsed()));
@@ -900,6 +911,48 @@ mod tests {
             fix_all_state_until(&worker, &mut check, &settings, text, |_| true),
             LlmState::Unavailable
         );
+    }
+
+    /// Waits until `worker.is_reachable()` is `reachable` (at most five seconds).
+    fn wait_for_reachable(worker: &LlmWorker, reachable: bool) -> bool {
+        let started = Instant::now();
+        while worker.is_reachable() != reachable && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        worker.is_reachable()
+    }
+
+    #[test]
+    fn a_failed_request_makes_the_server_unreachable() {
+        // Nothing listens on port 9 (discard).
+        let worker = LlmWorker::new();
+        assert!(worker.is_reachable());
+
+        worker.check_now(
+            &enabled_settings(),
+            Dialect::American,
+            vec!["We goed home.".to_owned()],
+        );
+
+        assert!(!wait_for_reachable(&worker, false));
+    }
+
+    #[test]
+    fn an_answered_request_makes_the_server_reachable_again() {
+        let (endpoint, _) = mock_server("We went home.");
+        let mut settings = enabled_settings();
+        settings.check.endpoint = endpoint;
+        settings.check.timeout_ms = 5_000;
+        let worker = LlmWorker::new();
+        worker.last_failed.store(true, Ordering::SeqCst);
+
+        worker.check_now(
+            &settings,
+            Dialect::American,
+            vec!["We goed home.".to_owned()],
+        );
+
+        assert!(wait_for_reachable(&worker, true));
     }
 
     #[test]
