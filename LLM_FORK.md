@@ -126,7 +126,8 @@ underlines in the other apps. Only the model finds errors:
   has not checked yet has no underline.
 - A click on an underline shows the "Fix all" preview of the text field at once: each changed
   sentence in full, with the removed text struck through and the inserted text highlighted.
-  "Apply" writes all fixes. While the model checks other sentences of the field, the preview
+  A click on the preview text writes all fixes; Escape or a click outside the popup closes it
+  without changes. While the model checks other sentences of the field, the preview
   shows the fixes that are ready and "Checking N more sentences...", and it adds the new fixes
   when they arrive.
 - Below the preview: "Fix this only" writes only the fix of the clicked underline, and "Add to
@@ -176,9 +177,9 @@ The events (the `event` field of each line):
 - `applied` (`how`: `popup` or `fix_all`), `ignored`, `added_to_dictionary` (with the word) and
   `rule_disabled` (also "Turn off AI check"): the popup actions.
 - `fix_all`: "Fix all" first shows a preview of the changed sentences, and writes only after
-  "Apply". A click with edits gives `preview_shown` (with the edits), then one event for its
-  end: `written` (Apply, with the edits), `preview_cancelled` (Cancel, Escape or a click
-  outside, with the edits) or `write_failed`. A click that ends without a preview gives one
+  a click on the preview text. A click with edits gives `preview_shown` (with the edits), then
+  one event for its end: `written` (a click on the preview text, with the edits),
+  `preview_cancelled` (Escape or a click outside, with the edits) or `write_failed`. A click that ends without a preview gives one
   event with the reason: `nothing_to_fix`, `text_changed` (also when the text changes while the
   preview is open), `cancelled` (closed while waiting for the AI check) or `busy`.
 - `fixed_differently`: you changed the underlined text by hand to a text that is not a
