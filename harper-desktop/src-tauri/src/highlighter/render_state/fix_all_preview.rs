@@ -55,14 +55,15 @@ pub struct PreviewLayout {
 struct LlmOnlyContent {
     /// The measured "Checking N more sentences..." line.
     checking: Option<Arc<egui::Galley>>,
-    /// The label of the "Fix this only" button.
+    /// The label of the "Fix only" button.
     fix_this_only: Option<String>,
-    add_to_dictionary: bool,
+    /// The label of the "Add to dict" button.
+    add_to_dictionary: Option<String>,
 }
 
 impl LlmOnlyContent {
     fn has_actions(&self) -> bool {
-        self.fix_this_only.is_some() || self.add_to_dictionary
+        self.fix_this_only.is_some() || self.add_to_dictionary.is_some()
     }
 
     /// The height of the checking line with the gap above it, and of the actions row with the
@@ -94,14 +95,14 @@ impl PreviewLayout {
     }
 
     /// PROTOTYPE: adds the content of the LLM-only mode: the `checking` line below the
-    /// sentences, and a row with "Fix this only" (with the label `fix_this_only`) and "Add to
-    /// dictionary" below the sentences.
+    /// sentences, and a row with "Fix only" (with the label `fix_this_only`) and "Add to dict"
+    /// (with the label `add_to_dictionary`) below the sentences.
     pub fn with_llm_only(
         mut self,
         painter: &egui::Painter,
         checking: Option<&str>,
         fix_this_only: Option<&str>,
-        add_to_dictionary: bool,
+        add_to_dictionary: Option<&str>,
     ) -> Self {
         self.llm_only = Some(LlmOnlyContent {
             checking: checking.map(|text| {
@@ -113,7 +114,7 @@ impl PreviewLayout {
                 )
             }),
             fix_this_only: fix_this_only.map(str::to_owned),
-            add_to_dictionary,
+            add_to_dictionary: add_to_dictionary.map(str::to_owned),
         });
         self
     }
@@ -326,7 +327,7 @@ fn render_sentences(ui: &mut egui::Ui, layout: &PreviewLayout, max_height: f32) 
     clicked
 }
 
-/// PROTOTYPE: draws "Fix this only" and "Add to dictionary" side by side at the left end of
+/// PROTOTYPE: draws "Fix only" and "Add to dict" side by side at the left end of
 /// their row.
 fn render_llm_only_actions(
     ui: &mut egui::Ui,
@@ -350,14 +351,15 @@ fn render_llm_only_actions(
                 )
                 .clicked()
             });
-            let add_to_dictionary = content.add_to_dictionary
-                && flyout_button(
+            let add_to_dictionary = content.add_to_dictionary.as_deref().is_some_and(|label| {
+                flyout_button(
                     ui,
-                    ButtonContent::Text("Add to dictionary"),
+                    ButtonContent::Text(label),
                     palette.button_background,
                     "Add the clicked word to the user dictionary",
                 )
-                .clicked();
+                .clicked()
+            });
 
             if fix_this_only {
                 Some(PreviewAction::FixThisOnly)
@@ -428,7 +430,7 @@ mod tests {
         count: usize,
         checking: Option<&str>,
         fix_this_only: Option<&str>,
-        add_to_dictionary: bool,
+        add_to_dictionary: Option<&str>,
     ) -> PreviewLayout {
         let context = egui::Context::default();
         let mut layout = None;
@@ -448,13 +450,14 @@ mod tests {
     #[test]
     fn llm_only_content_makes_the_card_taller() {
         let plain = layout_of(1).card_height();
-        let actions = llm_only_layout_of(1, None, Some("Fix this only: \"went\""), true);
-        let checking = llm_only_layout_of(1, Some("Checking 2 more sentences..."), None, false);
+        let actions =
+            llm_only_layout_of(1, None, Some("Fix only: went"), Some("Add to dict: goed"));
+        let checking = llm_only_layout_of(1, Some("Checking 2 more sentences..."), None, None);
         let both = llm_only_layout_of(
             1,
             Some("Checking 2 more sentences..."),
-            Some("Fix this only: \"went\""),
-            false,
+            Some("Fix only: went"),
+            None,
         );
 
         assert_eq!(
@@ -466,10 +469,7 @@ mod tests {
             both.card_height(),
             checking.card_height() + DIVIDER_WIDTH + ACTIONS_ROW_HEIGHT
         );
-        assert_eq!(
-            llm_only_layout_of(1, None, None, false).card_height(),
-            plain
-        );
+        assert_eq!(llm_only_layout_of(1, None, None, None).card_height(), plain);
     }
 
     #[test]
@@ -481,20 +481,20 @@ mod tests {
     #[test]
     fn llm_only_preview_without_fixes_cannot_be_applied() {
         assert!(layout_of(0).can_apply());
-        assert!(llm_only_layout_of(1, None, None, false).can_apply());
+        assert!(llm_only_layout_of(1, None, None, None).can_apply());
         assert!(
-            !llm_only_layout_of(0, Some("Checking 1 more sentence..."), None, false).can_apply()
+            !llm_only_layout_of(0, Some("Checking 1 more sentence..."), None, None).can_apply()
         );
     }
 
-    /// The width of the "Fix this only" and "Add to dictionary" row with `label`, drawn with the
+    /// The width of the "Fix only" and "Add to dict" row with these labels, drawn with the
     /// overlay fonts.
-    fn actions_row_width(label: &str) -> f32 {
+    fn actions_row_width(fix_only: &str, add_to_dict: &str) -> f32 {
         let context = crate::highlighter::fonts::context();
         let content = LlmOnlyContent {
             checking: None,
-            fix_this_only: Some(label.to_owned()),
-            add_to_dictionary: true,
+            fix_this_only: Some(fix_only.to_owned()),
+            add_to_dictionary: Some(add_to_dict.to_owned()),
         };
         let mut width = 0.0;
         let _ = context.run_ui(egui::RawInput::default(), |ui| {
@@ -507,22 +507,24 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_fix_this_only_label_fits_the_preview_with_add_to_dictionary() {
+    fn the_two_longest_labels_fit_the_preview_side_by_side() {
         let source: String = "W".repeat(40);
         let lint = harper_core::linting::Lint {
             span: harper_core::Span::new(0, 40),
-            suggestions: vec![harper_core::linting::Suggestion::Remove],
+            suggestions: vec![harper_core::linting::Suggestion::ReplaceWith(
+                "M".repeat(40).chars().collect(),
+            )],
             ..Default::default()
         };
-        let (_, label) = crate::llm_only::popup_actions(&lint, &source)
-            .fix_this_only
-            .unwrap();
+        let actions = crate::llm_only::popup_actions(&lint, &source);
+        let (_, fix_only) = actions.fix_this_only.clone().unwrap();
+        let add_to_dict = actions.dictionary_label().unwrap();
 
-        let width = actions_row_width(&label);
+        let width = actions_row_width(&fix_only, &add_to_dict);
 
         assert!(
             width <= PREVIEW_WIDTH,
-            "the row of {label:?} is {width} wide"
+            "the row of {fix_only:?} and {add_to_dict:?} is {width} wide"
         );
     }
 

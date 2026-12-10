@@ -62,18 +62,28 @@ pub fn mode_change_message(
     })
 }
 
-/// The longest replacement that the "Fix this only" button shows in full. With this limit, the
-/// widest label and "Add to dictionary" fit in the width of the preview (a test in
+/// The longest text that the "Fix only" and "Add to dict" buttons show in full. With this
+/// limit, the two widest labels fit side by side in the width of the preview (a test in
 /// `fix_all_preview.rs` measures it).
 const MAX_LABEL_CHARS: usize = 10;
 
 /// The actions of the LLM-only popup for the clicked underline, below the preview.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PopupActions {
-    /// The fix of the clicked underline and the label of its button ("Fix this only").
+    /// The fix of the clicked underline and the label of its button ("Fix only: flag").
     pub fix_this_only: Option<(Suggestion, String)>,
     /// The clicked word, for "Add to dictionary". Only a single word that the fix replaces.
     pub dictionary_word: Option<String>,
+}
+
+impl PopupActions {
+    /// The label of the "Add to dictionary" button, with the word: "Add to dict: flg".
+    pub fn dictionary_label(&self) -> Option<String> {
+        self.dictionary_word.as_ref().map(|word| {
+            let chars: Vec<char> = word.chars().collect();
+            format!("Add to dict: {}", shortened(&chars))
+        })
+    }
 }
 
 /// The actions for the lint `lint` in the text `source_text`.
@@ -163,19 +173,32 @@ pub fn drop_dictionary_word_changes(
         .collect()
 }
 
-/// The label of the "Fix this only" button, with the new text of the fix.
+/// The label of the "Fix only" button, with the new text of the fix: "Fix only: flag".
 fn fix_this_only_label(suggestion: &Suggestion, problem_text: &str) -> String {
     match suggestion {
         Suggestion::ReplaceWith(chars) if !chars.is_empty() => {
-            format!("Fix this only: \"{}\"", shortened(chars))
+            format!("Fix only: {}", quoted_if_punctuation(&shortened(chars)))
         }
         Suggestion::InsertAfter(chars) if !chars.is_empty() => {
-            format!("Fix this only: add \"{}\"", shortened(chars))
+            format!("Fix only: add {}", quoted_if_punctuation(&shortened(chars)))
         }
         Suggestion::ReplaceWith(_) | Suggestion::InsertAfter(_) | Suggestion::Remove => {
             let problem_text: Vec<char> = problem_text.trim().chars().collect();
-            format!("Fix this only: remove \"{}\"", shortened(&problem_text))
+            format!(
+                "Fix only: remove {}",
+                quoted_if_punctuation(&shortened(&problem_text))
+            )
         }
+    }
+}
+
+/// `text` in quotes when it has no letters or digits (for example a comma), so that it can be
+/// seen in the label.
+fn quoted_if_punctuation(text: &str) -> String {
+    if text.chars().any(char::is_alphanumeric) {
+        text.to_owned()
+    } else {
+        format!("\"{text}\"")
     }
 }
 
@@ -294,7 +317,7 @@ mod tests {
 
         assert_eq!(
             actions.fix_this_only,
-            Some((replace("your"), "Fix this only: \"your\"".to_owned()))
+            Some((replace("your"), "Fix only: your".to_owned()))
         );
         assert_eq!(actions.dictionary_word.as_deref(), Some("youre"));
     }
@@ -314,17 +337,14 @@ mod tests {
         let actions = popup_actions(&lint(0, 7, insert.clone()), "However we left.");
         assert_eq!(
             actions.fix_this_only,
-            Some((insert, "Fix this only: add \",\"".to_owned()))
+            Some((insert, "Fix only: add \",\"".to_owned()))
         );
         assert_eq!(actions.dictionary_word, None);
 
         let actions = popup_actions(&lint(4, 8, Suggestion::Remove), "the the cat");
         assert_eq!(
             actions.fix_this_only,
-            Some((
-                Suggestion::Remove,
-                "Fix this only: remove \"the\"".to_owned()
-            ))
+            Some((Suggestion::Remove, "Fix only: remove the".to_owned()))
         );
         assert_eq!(actions.dictionary_word, None);
     }
@@ -414,10 +434,25 @@ mod tests {
             "ab cd",
         );
 
+        assert_eq!(actions.fix_this_only.unwrap().1, "Fix only: a very ...");
+    }
+
+    #[test]
+    fn the_dictionary_label_has_the_clicked_word() {
+        let actions = popup_actions(&lint(0, 3, replace("flag")), "flg here");
         assert_eq!(
-            actions.fix_this_only.unwrap().1,
-            "Fix this only: \"a very ...\""
+            actions.dictionary_label().as_deref(),
+            Some("Add to dict: flg")
         );
+        assert_eq!(actions.fix_this_only.unwrap().1, "Fix only: flag");
+
+        let long = popup_actions(&lint(0, 14, replace("word")), "averylongwordx");
+        assert_eq!(
+            long.dictionary_label().as_deref(),
+            Some("Add to dict: averylo...")
+        );
+        let none = popup_actions(&lint(0, 2, replace("a b")), "ab");
+        assert_eq!(none.dictionary_label(), None);
     }
 
     #[test]

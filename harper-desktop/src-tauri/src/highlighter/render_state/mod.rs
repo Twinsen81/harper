@@ -733,7 +733,7 @@ impl RenderState {
                     .fix_this_only
                     .as_ref()
                     .map(|(_, label)| label.as_str()),
-                actions.dictionary_word.is_some(),
+                actions.dictionary_label().as_deref(),
             );
         }
         let rect = preview_rect(
@@ -1970,7 +1970,7 @@ mod tests {
             Some(PopupActions {
                 fix_this_only: Some((
                     Suggestion::ReplaceWith("the".chars().collect()),
-                    "Fix this only: \"the\"".to_owned()
+                    "Fix only: the".to_owned()
                 )),
                 dictionary_word: Some("teh".to_owned()),
             })

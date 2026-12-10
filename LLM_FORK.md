@@ -130,8 +130,8 @@ underlines in the other apps. Only the model finds errors:
   without changes. While the model checks other sentences of the field, the preview
   shows the fixes that are ready and "Checking N more sentences...", and it adds the new fixes
   when they arrive.
-- Below the preview: "Fix this only" writes only the fix of the clicked underline, and "Add to
-  dictionary" adds the clicked word to your dictionary. "Add to dictionary" shows only for a fix
+- Below the preview: "Fix only: <new text>" writes only the fix of the clicked underline, and
+  "Add to dict: <word>" adds the clicked word to your dictionary. "Add to dict" shows only for a fix
   that replaces one word with one other word that does not contain it. A fix that changes or
   removes a word of your dictionary is not shown. A fix that keeps the word, for example
   "need book" to "need a book" with "book" in your dictionary, is shown.
@@ -195,8 +195,8 @@ The events (the `event` field of each line):
 
 In the mode of "LLM finds all errors", each line also has `"mode": "llm_only"`. Lines without
 `mode` come from the normal mode (Harper's rules and the AI check). In the LLM-only mode, a
-click on an underline gives a `fix_all` click (`preview_shown`, then its end); "Fix this only" gives
-`applied` and "Add to dictionary" gives `added_to_dictionary`, each followed by
+click on an underline gives a `fix_all` click (`preview_shown`, then its end); "Fix only" gives
+`applied` and "Add to dict" gives `added_to_dictionary`, each followed by
 `preview_cancelled`.
 
 How the manual edits are found: when the text of the same text field changes and the edit
