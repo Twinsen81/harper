@@ -34,6 +34,8 @@ pub struct PopupPalette {
     pub button_hover_brightness: f32,
     /// The alpha of the lint color behind inline code in the lint message.
     pub code_background_alpha: u8,
+    /// PROTOTYPE: behind the inserted text in the "Fix all" preview.
+    pub inserted_background: egui::Color32,
 }
 
 pub const LIGHT: PopupPalette = PopupPalette {
@@ -51,6 +53,7 @@ pub const LIGHT: PopupPalette = PopupPalette {
     button_text: egui::Color32::from_rgb(0x00, 0x00, 0x00),
     button_hover_brightness: 0.92,
     code_background_alpha: 40,
+    inserted_background: egui::Color32::from_rgb(0xac, 0xee, 0xbb),
 };
 
 pub const DARK: PopupPalette = PopupPalette {
@@ -69,6 +72,7 @@ pub const DARK: PopupPalette = PopupPalette {
     button_hover_brightness: 1.15,
     // At 40, muted text on the yellow tint of Style lints is only 4.36:1.
     code_background_alpha: 28,
+    inserted_background: egui::Color32::from_rgb(0x1a, 0x4a, 0x29),
 };
 
 impl PopupPalette {
@@ -319,6 +323,18 @@ mod tests {
                     TEXT_CONTRAST,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn inserted_text_of_the_fix_all_preview_is_readable() {
+        for palette in [&LIGHT, &DARK] {
+            assert_contrast(
+                "text on inserted text",
+                palette.text,
+                palette.inserted_background,
+                TEXT_CONTRAST,
+            );
         }
     }
 

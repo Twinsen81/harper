@@ -13,12 +13,12 @@ use crate::rect::Rect;
 
 const LIST_WIDTH: f32 = 210.0;
 const FLYOUT_WIDTH: f32 = 190.0;
-const DIVIDER_WIDTH: f32 = 1.0;
-const BORDER_WIDTH: f32 = 1.0;
+pub const DIVIDER_WIDTH: f32 = 1.0;
+pub const BORDER_WIDTH: f32 = 1.0;
 const LIST_CARD_WIDTH: f32 = LIST_WIDTH + 2.0 * BORDER_WIDTH;
 const FLYOUT_CARD_WIDTH: f32 = FLYOUT_WIDTH + 2.0 * BORDER_WIDTH;
 /// The maximum height of either card. Content that does not fit scrolls.
-const CARD_HEIGHT: f32 = 400.0;
+pub const CARD_HEIGHT: f32 = 400.0;
 const CARD_CORNER_RADIUS: u8 = 8;
 const ROW_HEIGHT: f32 = 30.0;
 const LIST_PADDING_Y: f32 = 4.0;
@@ -125,14 +125,14 @@ pub struct FixAllRow {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Glyph {
+pub enum Glyph {
     Sliders,
     BookDown,
 }
 
 /// The visible content of a [`flyout_button`].
 #[derive(Debug, Clone, Copy)]
-enum ButtonContent<'a> {
+pub enum ButtonContent<'a> {
     Text(&'a str),
     Glyph(Glyph),
 }
@@ -237,7 +237,7 @@ fn show_card<R>(
 
 /// The background, border, rounded corners, and shadow shared by both popup cards and tooltips,
 /// like the Chrome extension's `.harper-container` and `.harper-flyout`.
-fn card_frame(palette: &PopupPalette) -> egui::Frame {
+pub fn card_frame(palette: &PopupPalette) -> egui::Frame {
     egui::Frame::new()
         .fill(palette.popup_background)
         .stroke(egui::Stroke::new(BORDER_WIDTH, palette.popup_border))
@@ -711,7 +711,7 @@ fn disable_rule_row(ui: &mut egui::Ui, is_llm_lint: bool) -> egui::Response {
 /// Renders a compact button in the style of the Chrome extension's `.harper-btn`.
 ///
 /// The fill changes on hover, like the CSS `brightness()` filter.
-fn flyout_button(
+pub fn flyout_button(
     ui: &mut egui::Ui,
     content: ButtonContent,
     fill: egui::Color32,
@@ -789,7 +789,7 @@ fn render_lint_message(
 }
 
 /// Applies tooltip styling that visually belongs with the suggestion popup instead of egui defaults.
-fn hover_text(response: egui::Response, hover_text: impl Into<String>) -> egui::Response {
+pub fn hover_text(response: egui::Response, hover_text: impl Into<String>) -> egui::Response {
     let hover_text = hover_text.into();
     let palette = PopupPalette::of(&response.ctx);
 
@@ -812,7 +812,7 @@ fn hover_text(response: egui::Response, hover_text: impl Into<String>) -> egui::
 /// Lays out one line of text, cut off with an ellipsis when it is wider than `max_width`.
 ///
 /// The galley uses a placeholder color, so [`paint_text`] can choose the color when it paints.
-fn single_line_galley(
+pub fn single_line_galley(
     ui: &egui::Ui,
     text: &str,
     size: f32,
@@ -828,7 +828,7 @@ fn single_line_galley(
 }
 
 /// Paints a galley with its left edge at `left`, centered vertically on `center_y`.
-fn paint_text(
+pub fn paint_text(
     painter: &egui::Painter,
     left: f32,
     center_y: f32,

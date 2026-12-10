@@ -1,4 +1,5 @@
 mod draw_highlight;
+mod fix_all_preview;
 mod palette;
 mod popup_layout;
 mod render_lint_card;
@@ -11,6 +12,7 @@ use harper_core::{Document, linting::LintKind};
 
 use self::{
     draw_highlight::draw_highlight,
+    fix_all_preview::{PreviewAction, PreviewLayout, preview_rect, render_fix_all_preview},
     popup_layout::{PopupLayout, approach},
     render_lint_card::{
         FIRST_ROW_OFFSET, FixAllRow, LintCardAction, TipLayout, popup_layout_for_lint,
@@ -22,7 +24,7 @@ use super::{
     StartFixAll,
 };
 use crate::{
-    fix_all::VisibleLint,
+    fix_all::{LineEdit, PreviewPart, VisibleLint, preview},
     lint_kind_color::lint_kind_color,
     rect::{ActionableLint, Rect},
     suggestion_log::{FixAllResult, UserAction},
@@ -93,6 +95,10 @@ pub struct RenderState {
     /// session: new LLM lints can arrive during the wait and change the lint indices.
     fix_all: Option<FixAllSession>,
 
+    /// PROTOTYPE: the edits of a finished "Fix all" request, which the popup shows in place of
+    /// the lint cards until the user applies or closes them.
+    fix_all_preview: Option<FixAllPreview>,
+
     /// PROTOTYPE: called for each popup action and each end of "Fix all", for the suggestion
     /// log.
     report_action: ReportAction,
@@ -102,6 +108,14 @@ pub struct RenderState {
 struct FixAllSession {
     source_text: String,
     pending: PendingFixAll,
+}
+
+/// PROTOTYPE: the "Fix all" preview of `edits` in the text field with the text `source_text`.
+/// "Apply" writes exactly `edits`; `sentences` shows them.
+struct FixAllPreview {
+    source_text: String,
+    edits: Vec<LineEdit>,
+    sentences: Vec<Vec<PreviewPart>>,
 }
 
 impl RenderState {
@@ -132,6 +146,7 @@ impl RenderState {
             open_settings,
             start_fix_all,
             fix_all: None,
+            fix_all_preview: None,
             report_action,
         };
         state.set_lints(rects);
@@ -153,6 +168,17 @@ impl RenderState {
             self.invalidate_popup_bounds();
         }
         let popup_before = (self.highlighted_lint, self.shown_suggestion);
+        if let Some(preview) = self.fix_all_preview.take_if(|preview| {
+            !lints
+                .iter()
+                .any(|lint| lint.source_text == preview.source_text)
+        }) {
+            eprintln!("Fix all: the text changed, the preview is closed");
+            (self.report_action)(&UserAction::FixAll {
+                source_text: preview.source_text,
+                result: FixAllResult::TextChanged,
+            });
+        }
         let same_lint = self.highlighted_lint.is_some_and(|index| {
             self.lints()
                 .get(index)
@@ -197,12 +223,20 @@ impl RenderState {
         })
     }
 
-    /// PROTOTYPE: while "Fix all" waits, the popup stays on the clicked lint when only its index
-    /// changes, so that the working state stays visible. Returns the lint's index in `lints`.
+    /// PROTOTYPE: while "Fix all" waits or shows its preview, the popup stays on the clicked
+    /// lint when only its index changes, so that the working state or the preview stays visible.
+    /// Returns the lint's index in `lints`.
     fn fix_all_lint_index(&self, lints: &[ActionableLint]) -> Option<usize> {
-        let session = self.fix_all.as_ref()?;
+        let source_text = self
+            .fix_all
+            .as_ref()
+            .map(|session| &session.source_text)
+            .or(self
+                .fix_all_preview
+                .as_ref()
+                .map(|preview| &preview.source_text))?;
         let old = self.lints().get(self.highlighted_lint?)?;
-        if old.source_text != session.source_text {
+        if old.source_text != *source_text {
             return None;
         }
 
@@ -233,7 +267,8 @@ impl RenderState {
     }
 
     /// PROTOTYPE: starts "Fix all" for the text field of the lint at `index` with all its
-    /// visible lints, unless a request already waits. Writes at once when the edits are ready.
+    /// visible lints, unless a request already waits. Shows the preview at once when the edits
+    /// are ready.
     fn start_fix_all(&mut self, index: usize) {
         let Some(source_text) = self.lints().get(index).map(|lint| lint.source_text.clone()) else {
             return;
@@ -264,9 +299,11 @@ impl RenderState {
         self.poll_fix_all();
     }
 
-    /// PROTOTYPE: asks the waiting "Fix all" request for its edits. When they are ready, writes
-    /// them into the text field and closes the popup. Nothing is written when no lint of the
-    /// latest read has the text of the request: the text changed, or the field is gone.
+    /// PROTOTYPE: asks the waiting "Fix all" request for its edits. When they are ready, the
+    /// popup shows their preview, and nothing is written yet. Without edits, or when no lint of
+    /// the latest read has the text of the request (the text changed, or the field is gone), the
+    /// popup closes. When the popup moved to another text field, the request ends without a
+    /// preview.
     ///
     /// Returns whether the display needs repainting.
     pub fn poll_fix_all(&mut self) -> bool {
@@ -279,16 +316,66 @@ impl RenderState {
         let source_text = std::mem::take(&mut session.source_text);
         self.fix_all = None;
 
+        let has_writer = self
+            .lints()
+            .iter()
+            .find(|lint| lint.source_text == source_text)
+            .and_then(ActionableLint::fix_all_writer)
+            .is_some();
+        let popup_on_text = self
+            .highlighted_lint
+            .and_then(|index| self.lints().get(index))
+            .is_some_and(|lint| lint.source_text == source_text);
+        let result = if !has_writer {
+            eprintln!("Fix all: the text changed, nothing is written");
+            FixAllResult::TextChanged
+        } else if edits.is_empty() {
+            eprintln!("Fix all: nothing to fix");
+            FixAllResult::NothingToFix
+        } else if !popup_on_text {
+            eprintln!("Fix all: the popup moved to another text field, no preview");
+            FixAllResult::Cancelled
+        } else {
+            eprintln!("Fix all: showing the preview of {} edits", edits.len());
+            (self.report_action)(&UserAction::FixAll {
+                source_text: source_text.clone(),
+                result: FixAllResult::PreviewShown(edits.clone()),
+            });
+            self.fix_all_preview = Some(FixAllPreview {
+                sentences: preview(&source_text, &edits),
+                source_text,
+                edits,
+            });
+            self.invalidate_popup_bounds();
+            return true;
+        };
+        (self.report_action)(&UserAction::FixAll {
+            source_text,
+            result,
+        });
+
+        if popup_on_text {
+            self.close_popup();
+        }
+        true
+    }
+
+    /// PROTOTYPE: writes the edits of the "Fix all" preview into the text field and closes the
+    /// popup. Nothing is written when no lint of the latest read has the text of the preview.
+    fn apply_fix_all_preview(&mut self) {
+        let Some(FixAllPreview {
+            source_text, edits, ..
+        }) = self.fix_all_preview.take()
+        else {
+            return;
+        };
+
         let writer = self
             .lints()
             .iter()
             .find(|lint| lint.source_text == source_text)
             .and_then(ActionableLint::fix_all_writer);
         let result = match writer {
-            Some(_) if edits.is_empty() => {
-                eprintln!("Fix all: nothing to fix");
-                FixAllResult::NothingToFix
-            }
             Some(writer) => {
                 eprintln!("Fix all: writing {} edits", edits.len());
                 match writer(&edits) {
@@ -307,7 +394,17 @@ impl RenderState {
         });
 
         self.close_popup();
-        true
+    }
+
+    /// PROTOTYPE: closes the "Fix all" preview, if one is open, without writing.
+    fn cancel_fix_all_preview(&mut self) {
+        if let Some(preview) = self.fix_all_preview.take() {
+            eprintln!("Fix all: the preview is closed, nothing is written");
+            (self.report_action)(&UserAction::FixAll {
+                source_text: preview.source_text,
+                result: FixAllResult::PreviewCancelled(preview.edits),
+            });
+        }
     }
 
     /// Updates which lint owns the suggestion popup without exposing render-state internals.
@@ -336,6 +433,7 @@ impl RenderState {
             return;
         }
         if self.highlighted_lint != highlighted_lint {
+            self.cancel_fix_all_preview();
             self.current_tip = choose_tip();
         }
         self.invalidate_popup_bounds();
@@ -347,7 +445,9 @@ impl RenderState {
     }
 
     /// Clears all popup-session state, including a selected tip, for every close path.
+    /// PROTOTYPE: this also closes the "Fix all" preview without writing.
     pub fn close_popup(&mut self) {
+        self.cancel_fix_all_preview();
         self.invalidate_popup_bounds();
         self.highlighted_lint = None;
         self.shown_suggestion = None;
@@ -357,7 +457,8 @@ impl RenderState {
     }
 
     /// Closes the popup at the user's request: the close button, Escape, or a click outside.
-    /// PROTOTYPE: this also cancels a waiting "Fix all" request.
+    /// PROTOTYPE: this also cancels a waiting "Fix all" request and closes the "Fix all"
+    /// preview without writing.
     pub fn dismiss_popup(&mut self) {
         if let Some(session) = self.fix_all.take() {
             eprintln!("Fix all: cancelled");
@@ -494,6 +595,46 @@ impl RenderState {
         }
     }
 
+    /// PROTOTYPE: draws the "Fix all" preview in place of the lint cards of the lint at `index`,
+    /// and runs the button that the user clicked.
+    ///
+    /// Like a new popup, the first frame of a preview is discarded when egui can run a second
+    /// pass, so that a click never hits a button that the user has not seen yet.
+    fn render_fix_all_preview(&mut self, ui: &mut egui::Ui, index: usize, window_rect: egui::Rect) {
+        let Some(preview) = &self.fix_all_preview else {
+            return;
+        };
+        let layout = PreviewLayout::new(ui.painter(), &preview.sentences);
+        let rect = preview_rect(
+            &to_window_space(&self.lints()[index].rect, window_rect),
+            egui::Rect::from_min_size(egui::Pos2::ZERO, window_rect.size()),
+            &layout,
+        );
+
+        let first_frame = self.rendered_popup.is_none();
+        let (action, drawn) = render_fix_all_preview(ui, rect, &layout);
+        self.rendered_popup = Some(PopupLayout {
+            list: drawn.translate(window_rect.min.to_vec2()),
+            flyout: egui::Rect::NOTHING,
+        });
+        if first_frame {
+            ui.ctx().request_discard("the Fix all preview appeared");
+        }
+        if ui.ctx().will_discard() {
+            return;
+        }
+
+        match action {
+            Some(PreviewAction::Apply) => {
+                eprintln!("Popup: apply the Fix all preview");
+                self.apply_fix_all_preview();
+            }
+            Some(PreviewAction::Cancel) => self.dismiss_popup(),
+            None => return,
+        }
+        ui.ctx().request_repaint();
+    }
+
     /// Draws highlights and the active popup from the same state used by hit-testing so visible
     /// regions and clickable regions do not drift apart.
     ///
@@ -517,6 +658,11 @@ impl RenderState {
             && let Some(positioned_lint) = self.lints().get(index)
             && popup_window(screen_rects, &positioned_lint.rect) == Some(window)
         {
+            if self.fix_all_preview.is_some() {
+                self.render_fix_all_preview(ui, index, window_rect);
+                return;
+            }
+
             // Only this window's fonts and DPI may determine popup measurements.
             let tip_layout = self
                 .current_tip
@@ -591,6 +737,8 @@ impl RenderState {
                 || (flyout_resized && !discarded)
                 || popup_before != (self.highlighted_lint, self.shown_suggestion)
                 || fix_all_before != self.fix_all.is_some()
+                // PROTOTYPE: the click on "Fix all" showed the preview at once.
+                || self.fix_all_preview.is_some()
             {
                 ui.ctx().request_repaint();
             }
@@ -1020,7 +1168,32 @@ mod tests {
     }
 
     #[test]
-    fn ready_fix_all_writes_once_and_closes_the_popup() {
+    fn click_on_fix_all_row_with_ready_edits_draws_the_preview_next() {
+        let writes = Writes::default();
+        let ready = Ready::new(RefCell::new(Some(one_edit())));
+        let context = egui::Context::default();
+        let mut state = fix_all_state(
+            vec![lint_in(100.0, "teh word", &writes)],
+            &ready,
+            &Started::default(),
+        );
+        state.open_popup(Some(0), || None);
+        for _ in 0..30 {
+            paint_frame(&mut state, &context, 0, Vec::new());
+        }
+        let row = state.popup_layout().unwrap().list.min
+            + egui::vec2(80.0, FIRST_ROW_OFFSET + 2.0 * 30.0 + 15.0);
+
+        paint_frame(&mut state, &context, 0, click_events(row, true));
+        let delay = paint_frame(&mut state, &context, 0, click_events(row, false));
+
+        assert!(state.fix_all_preview.is_some());
+        assert_eq!(delay, Duration::ZERO);
+        assert!(writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn ready_fix_all_shows_the_preview_and_apply_writes_once() {
         let writes = Writes::default();
         let ready = Ready::default();
         let started = Started::default();
@@ -1032,15 +1205,28 @@ mod tests {
         *ready.borrow_mut() = Some(one_edit());
         assert!(state.poll_fix_all());
 
+        assert!(writes.borrow().is_empty());
+        assert!(state.has_popup());
+        assert!(state.fix_all.is_none());
+        let preview = state.fix_all_preview.as_ref().unwrap();
+        assert_eq!(preview.edits, one_edit());
+        assert_eq!(
+            preview.sentences,
+            crate::fix_all::preview("teh word", &one_edit())
+        );
+
+        state.apply_fix_all_preview();
+
         assert_eq!(*writes.borrow(), [one_edit()]);
         assert!(!state.has_popup());
-        assert!(state.fix_all.is_none());
+        assert!(state.fix_all_preview.is_none());
         assert!(!state.poll_fix_all());
+        state.apply_fix_all_preview();
         assert_eq!(writes.borrow().len(), 1);
     }
 
     #[test]
-    fn fix_all_that_is_ready_at_once_writes_at_the_click() {
+    fn fix_all_that_is_ready_at_once_shows_the_preview_at_the_click() {
         let writes = Writes::default();
         let ready = Ready::new(RefCell::new(Some(one_edit())));
         let started = Started::default();
@@ -1049,8 +1235,208 @@ mod tests {
 
         state.start_fix_all(0);
 
+        assert!(writes.borrow().is_empty());
+        assert!(state.has_popup());
+        assert!(state.fix_all_preview.is_some());
+    }
+
+    #[test]
+    fn closed_preview_writes_nothing() {
+        let close: [fn(&mut RenderState); 3] = [
+            // The "Cancel" button, Escape and a click outside dismiss the popup.
+            RenderState::dismiss_popup,
+            // A click on another underline.
+            |state| state.open_popup(Some(1), || None),
+            RenderState::close_popup,
+        ];
+        for close in close {
+            let writes = Writes::default();
+            let ready = Ready::new(RefCell::new(Some(one_edit())));
+            let lints = vec![
+                lint_in(100.0, "teh word", &writes),
+                lint_in(300.0, "teh word", &writes),
+            ];
+            let mut state = fix_all_state(lints, &ready, &Started::default());
+            state.open_popup(Some(0), || None);
+            state.start_fix_all(0);
+
+            close(&mut state);
+            state.apply_fix_all_preview();
+
+            assert!(writes.borrow().is_empty());
+            assert!(state.fix_all_preview.is_none());
+        }
+    }
+
+    #[test]
+    fn changed_text_during_the_preview_closes_it_and_writes_nothing() {
+        let writes = Writes::default();
+        let new_writes = Writes::default();
+        let ready = Ready::new(RefCell::new(Some(one_edit())));
+        let mut state = fix_all_state(
+            vec![lint_in(100.0, "teh word", &writes)],
+            &ready,
+            &Started::default(),
+        );
+        state.open_popup(Some(0), || None);
+        state.start_fix_all(0);
+        assert!(state.fix_all_preview.is_some());
+
+        assert!(state.set_lints(vec![lint_in(100.0, "teh words", &new_writes)]));
+        state.apply_fix_all_preview();
+
+        assert!(state.fix_all_preview.is_none());
+        assert!(!state.has_popup());
+        assert!(writes.borrow().is_empty());
+        assert!(new_writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn preview_follows_the_clicked_lint_when_new_lints_arrive() {
+        let writes = Writes::default();
+        let ready = Ready::new(RefCell::new(Some(one_edit())));
+        let mut state = fix_all_state(
+            vec![lint_in(100.0, "teh word", &writes)],
+            &ready,
+            &Started::default(),
+        );
+        state.open_popup(Some(0), || None);
+        state.start_fix_all(0);
+
+        let mut new_lint = lint_in(300.0, "teh word", &writes);
+        new_lint.rule_name = "LocalLlm".to_owned();
+        new_lint.lint.span = Span::new(4, 8);
+        state.set_lints(vec![new_lint, lint_in(100.0, "teh word", &writes)]);
+
+        assert_eq!(state.highlighted_lint, Some(1));
+        assert!(state.fix_all_preview.is_some());
+    }
+
+    #[test]
+    fn edits_that_are_ready_after_the_popup_moved_to_another_field_show_no_preview() {
+        let writes = Writes::default();
+        let ready = Ready::default();
+        let lints = vec![
+            lint_in(100.0, "teh word", &writes),
+            lint_in(300.0, "another field", &writes),
+        ];
+        let mut state = fix_all_state(lints, &ready, &Started::default());
+        state.open_popup(Some(0), || None);
+        state.start_fix_all(0);
+        state.open_popup(Some(1), || None);
+
+        *ready.borrow_mut() = Some(one_edit());
+        assert!(state.poll_fix_all());
+
+        assert!(state.fix_all_preview.is_none());
+        assert_eq!(state.highlighted_lint, Some(1));
+        assert!(writes.borrow().is_empty());
+    }
+
+    /// Paints the preview of `one_edit()` in "teh word" until its bounds are known, with a
+    /// writer that records its edits in `writes`.
+    fn painted_preview(context: &egui::Context, writes: &Writes) -> RenderState {
+        let ready = Ready::new(RefCell::new(Some(one_edit())));
+        let mut state = fix_all_state(
+            vec![lint_in(100.0, "teh word", writes)],
+            &ready,
+            &Started::default(),
+        );
+        state.open_popup(Some(0), || None);
+        state.start_fix_all(0);
+        for _ in 0..30 {
+            paint_frame(&mut state, context, 0, Vec::new());
+        }
+        assert!(state.fix_all_preview.is_some());
+        state
+    }
+
+    /// The primary button events of a click at `pos`.
+    fn click_events(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn click_at(state: &mut RenderState, context: &egui::Context, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            paint_frame(state, context, 0, click_events(pos, pressed));
+        }
+    }
+
+    /// The center of the "Apply" button of the preview card at `card`.
+    fn apply_button(card: egui::Rect) -> egui::Pos2 {
+        card.right_bottom() + egui::vec2(-30.0, -21.0)
+    }
+
+    /// The center of the "Cancel" button of the preview card at `card`.
+    fn cancel_button(card: egui::Rect) -> egui::Pos2 {
+        card.right_bottom() + egui::vec2(-95.0, -21.0)
+    }
+
+    #[test]
+    fn preview_card_replaces_both_lint_cards() {
+        let context = egui::Context::default();
+        let state = painted_preview(&context, &Writes::default());
+
+        let layout = state.popup_layout().unwrap();
+        assert!(layout.list.width() > 300.0);
+        assert!(!layout.flyout.is_positive());
+        assert_eq!(
+            state.hit_target_at_pos(layout.list.center()),
+            HitTarget::Popup
+        );
+        assert!(state.click_closes_popup(EMPTY_SPOT));
+    }
+
+    #[test]
+    fn click_on_apply_writes_the_previewed_edits() {
+        let context = egui::Context::default();
+        let writes = Writes::default();
+        let mut state = painted_preview(&context, &writes);
+        let card = state.popup_layout().unwrap().list;
+
+        click_at(&mut state, &context, apply_button(card));
+
         assert_eq!(*writes.borrow(), [one_edit()]);
         assert!(!state.has_popup());
+    }
+
+    #[test]
+    fn click_on_cancel_writes_nothing() {
+        let context = egui::Context::default();
+        let writes = Writes::default();
+        let mut state = painted_preview(&context, &writes);
+        let card = state.popup_layout().unwrap().list;
+
+        click_at(&mut state, &context, cancel_button(card));
+
+        assert!(writes.borrow().is_empty());
+        assert!(!state.has_popup());
+        assert!(state.fix_all_preview.is_none());
+    }
+
+    #[test]
+    fn click_in_the_first_frame_of_the_preview_does_nothing() {
+        let context = egui::Context::default();
+        let writes = Writes::default();
+        let mut state = painted_preview(&context, &writes);
+        let apply = apply_button(state.popup_layout().unwrap().list);
+
+        // The preview appears again: its first frame must not take the click.
+        state.invalidate_popup_bounds();
+        let mut events = click_events(apply, true);
+        events.extend(click_events(apply, false));
+        paint_frame(&mut state, &context, 0, events);
+
+        assert!(writes.borrow().is_empty());
+        assert!(state.fix_all_preview.is_some());
     }
 
     #[test]
@@ -1234,25 +1620,65 @@ mod tests {
     }
 
     #[test]
-    fn written_fix_all_is_reported_with_its_edits() {
-        let reported = fix_all_reports(Some(one_edit()), Ok(()), |_, _| {});
+    fn applied_preview_is_reported_with_its_edits() {
+        let reported = fix_all_reports(Some(one_edit()), Ok(()), |state, _| {
+            state.apply_fix_all_preview()
+        });
 
         assert_eq!(
             reported,
-            [fix_all_action(FixAllResult::Written(one_edit()))]
+            [
+                fix_all_action(FixAllResult::PreviewShown(one_edit())),
+                fix_all_action(FixAllResult::Written(one_edit()))
+            ]
         );
     }
 
     #[test]
     fn failed_fix_all_write_is_reported_with_the_error() {
-        let reported = fix_all_reports(Some(one_edit()), Err("no access".to_owned()), |_, _| {});
+        let reported =
+            fix_all_reports(Some(one_edit()), Err("no access".to_owned()), |state, _| {
+                state.apply_fix_all_preview()
+            });
 
         assert_eq!(
             reported,
-            [fix_all_action(FixAllResult::WriteFailed {
-                edits: one_edit(),
-                error: "no access".to_owned()
-            })]
+            [
+                fix_all_action(FixAllResult::PreviewShown(one_edit())),
+                fix_all_action(FixAllResult::WriteFailed {
+                    edits: one_edit(),
+                    error: "no access".to_owned()
+                })
+            ]
+        );
+    }
+
+    #[test]
+    fn cancelled_preview_is_reported_with_its_edits() {
+        let reported = fix_all_reports(Some(one_edit()), Ok(()), |state, _| state.dismiss_popup());
+
+        assert_eq!(
+            reported,
+            [
+                fix_all_action(FixAllResult::PreviewShown(one_edit())),
+                fix_all_action(FixAllResult::PreviewCancelled(one_edit()))
+            ]
+        );
+    }
+
+    #[test]
+    fn text_change_during_the_preview_is_reported_once() {
+        let reported = fix_all_reports(Some(one_edit()), Ok(()), |state, _| {
+            state.set_lints(vec![lint_in(100.0, "teh words", &Writes::default())]);
+            state.dismiss_popup();
+        });
+
+        assert_eq!(
+            reported,
+            [
+                fix_all_action(FixAllResult::PreviewShown(one_edit())),
+                fix_all_action(FixAllResult::TextChanged)
+            ]
         );
     }
 
