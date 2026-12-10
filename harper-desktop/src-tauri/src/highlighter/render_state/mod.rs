@@ -115,7 +115,7 @@ struct FixAllSession {
 }
 
 /// PROTOTYPE: the "Fix all" preview of `edits` in the text field with the text `source_text`.
-/// "Apply" writes exactly `edits`; `sentences` shows them.
+/// A click on the preview text writes exactly `edits`; `sentences` shows them.
 struct FixAllPreview {
     source_text: String,
     edits: Vec<LineEdit>,
@@ -769,7 +769,6 @@ impl RenderState {
                 eprintln!("Popup: apply the Fix all preview");
                 self.apply_fix_all_preview();
             }
-            PreviewAction::Cancel => self.dismiss_popup(),
             PreviewAction::FixThisOnly => {
                 let suggestion = self
                     .fix_all_preview
@@ -1416,7 +1415,7 @@ mod tests {
     #[test]
     fn closed_preview_writes_nothing() {
         let close: [fn(&mut RenderState); 3] = [
-            // The "Cancel" button, Escape and a click outside dismiss the popup.
+            // Escape and a click outside dismiss the popup.
             RenderState::dismiss_popup,
             // A click on another underline.
             |state| state.open_popup(Some(1), || None),
@@ -1543,14 +1542,14 @@ mod tests {
         }
     }
 
-    /// The center of the "Apply" button of the preview card at `card`.
-    fn apply_button(card: egui::Rect) -> egui::Pos2 {
-        card.right_bottom() + egui::vec2(-30.0, -21.0)
+    /// A point on the first line of the sentences of the preview card at `card`.
+    fn previewed_text(card: egui::Rect) -> egui::Pos2 {
+        card.left_top() + egui::vec2(60.0, 50.0)
     }
 
-    /// The center of the "Cancel" button of the preview card at `card`.
-    fn cancel_button(card: egui::Rect) -> egui::Pos2 {
-        card.right_bottom() + egui::vec2(-95.0, -21.0)
+    /// A point on the title of the preview card at `card`.
+    fn preview_title(card: egui::Rect) -> egui::Pos2 {
+        card.left_top() + egui::vec2(60.0, 15.0)
     }
 
     #[test]
@@ -1569,30 +1568,30 @@ mod tests {
     }
 
     #[test]
-    fn click_on_apply_writes_the_previewed_edits() {
+    fn click_on_the_previewed_text_writes_the_previewed_edits() {
         let context = egui::Context::default();
         let writes = Writes::default();
         let mut state = painted_preview(&context, &writes);
         let card = state.popup_layout().unwrap().list;
 
-        click_at(&mut state, &context, apply_button(card));
+        click_at(&mut state, &context, previewed_text(card));
 
         assert_eq!(*writes.borrow(), [one_edit()]);
         assert!(!state.has_popup());
     }
 
     #[test]
-    fn click_on_cancel_writes_nothing() {
+    fn click_on_the_title_of_the_preview_does_nothing() {
         let context = egui::Context::default();
         let writes = Writes::default();
         let mut state = painted_preview(&context, &writes);
         let card = state.popup_layout().unwrap().list;
 
-        click_at(&mut state, &context, cancel_button(card));
+        click_at(&mut state, &context, preview_title(card));
 
         assert!(writes.borrow().is_empty());
-        assert!(!state.has_popup());
-        assert!(state.fix_all_preview.is_none());
+        assert!(state.has_popup());
+        assert!(state.fix_all_preview.is_some());
     }
 
     #[test]
@@ -1600,7 +1599,7 @@ mod tests {
         let context = egui::Context::default();
         let writes = Writes::default();
         let mut state = painted_preview(&context, &writes);
-        let apply = apply_button(state.popup_layout().unwrap().list);
+        let apply = previewed_text(state.popup_layout().unwrap().list);
 
         // The preview appears again: its first frame must not take the click.
         state.invalidate_popup_bounds();
@@ -2172,11 +2171,11 @@ mod tests {
         }
         let card = state.popup_layout().unwrap().list;
 
-        // The actions row is above the button row (40 points) at the bottom of the card.
+        // The actions row (32 points) is at the bottom of the card.
         click_at(
             &mut state,
             &context,
-            card.left_bottom() + egui::vec2(40.0, -57.0),
+            card.left_bottom() + egui::vec2(40.0, -17.0),
         );
 
         assert_eq!(

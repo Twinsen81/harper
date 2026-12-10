@@ -104,7 +104,7 @@ pub enum FixAllOutcome {
     TextChanged,
     /// The user closed the popup while "Fix all" waited.
     Cancelled,
-    /// The user closed the preview (Cancel, Escape or a click outside), so nothing was written.
+    /// The user closed the preview (Escape or a click outside), so nothing was written.
     PreviewCancelled,
     /// Another "Fix all" request was waiting, so the click was ignored.
     Busy,

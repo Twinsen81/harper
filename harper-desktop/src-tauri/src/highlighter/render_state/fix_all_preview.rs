@@ -1,8 +1,9 @@
 //! PROTOTYPE: renders the preview card of "Fix all": the changed sentences with the changes
-//! marked, and the "Apply" and "Cancel" buttons.
+//! marked. A click on the sentences applies them. Escape and a click outside the card close
+//! it without changes (see `RenderState::dismiss_popup`).
 //!
 //! The card takes the place of both popup cards. It is anchored like the list card. Long
-//! previews scroll; the title and the buttons stay visible.
+//! previews scroll; the title and the actions of the LLM-only mode stay visible.
 
 use std::sync::Arc;
 
@@ -20,22 +21,22 @@ const PREVIEW_CARD_WIDTH: f32 = PREVIEW_WIDTH + 2.0 * BORDER_WIDTH;
 const PADDING: f32 = 10.0;
 const TITLE_HEIGHT: f32 = 30.0;
 const SENTENCE_GAP: f32 = 8.0;
-const BUTTON_ROW_HEIGHT: f32 = 40.0;
 const SENTENCE_FONT_SIZE: f32 = 13.0;
-/// The height of the card without the sentences: the borders, the title, the two dividers,
-/// the space above and below the sentences, and the button row.
-const FIXED_HEIGHT: f32 =
-    2.0 * BORDER_WIDTH + TITLE_HEIGHT + 2.0 * DIVIDER_WIDTH + 2.0 * PADDING + BUTTON_ROW_HEIGHT;
+/// The height of the card without the sentences: the borders, the title, the divider below
+/// it, and the space above and below the sentences.
+const FIXED_HEIGHT: f32 = 2.0 * BORDER_WIDTH + TITLE_HEIGHT + DIVIDER_WIDTH + 2.0 * PADDING;
+/// The space around the sentences that a hover marks as clickable.
+const HOVER_MARGIN: f32 = 4.0;
 
 /// PROTOTYPE: the height of the row with the actions of the LLM-only mode.
 const ACTIONS_ROW_HEIGHT: f32 = 32.0;
 const CHECKING_FONT_SIZE: f32 = 12.0;
 
-/// A button of the preview card.
+/// An action of the preview card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewAction {
+    /// A click on the sentences: write all changes.
     Apply,
-    Cancel,
     /// PROTOTYPE: LLM-only mode: apply only the fix of the clicked underline.
     FixThisOnly,
     /// PROTOTYPE: LLM-only mode: add the clicked word to the user dictionary.
@@ -64,14 +65,15 @@ impl LlmOnlyContent {
         self.fix_this_only.is_some() || self.add_to_dictionary
     }
 
-    /// The height of the checking line with the gap above it, and of the actions row.
+    /// The height of the checking line with the gap above it, and of the actions row with the
+    /// divider above it.
     fn height(&self) -> f32 {
         let checking = self
             .checking
             .as_ref()
             .map_or(0.0, |galley| SENTENCE_GAP + galley.size().y);
         let actions = if self.has_actions() {
-            ACTIONS_ROW_HEIGHT
+            DIVIDER_WIDTH + ACTIONS_ROW_HEIGHT
         } else {
             0.0
         };
@@ -93,7 +95,7 @@ impl PreviewLayout {
 
     /// PROTOTYPE: adds the content of the LLM-only mode: the `checking` line below the
     /// sentences, and a row with "Fix this only" (with the label `fix_this_only`) and "Add to
-    /// dictionary" above the "Apply" row.
+    /// dictionary" below the sentences.
     pub fn with_llm_only(
         mut self,
         painter: &egui::Painter,
@@ -121,8 +123,8 @@ impl PreviewLayout {
         self.llm_only.as_ref().map_or(0.0, LlmOnlyContent::height)
     }
 
-    /// Whether the card has the "Apply" button: a preview in the LLM-only mode can wait for its
-    /// first fix.
+    /// Whether a click on the sentences applies them: a preview in the LLM-only mode can wait
+    /// for its first fix.
     fn can_apply(&self) -> bool {
         self.llm_only.is_none() || !self.sentences.is_empty()
     }
@@ -188,7 +190,7 @@ pub fn preview_rect(anchor: &Rect, viewport: egui::Rect, layout: &PreviewLayout)
     .list
 }
 
-/// Renders the preview card at `rect` (see [`preview_rect`]) and returns the button the user
+/// Renders the preview card at `rect` (see [`preview_rect`]) and returns the action the user
 /// clicked, if any, and the drawn bounds of the card.
 pub fn render_fix_all_preview(
     ui: &mut egui::Ui,
@@ -207,20 +209,22 @@ pub fn render_fix_all_preview(
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                     ui.set_width(PREVIEW_WIDTH);
 
-                    render_title(ui, palette);
+                    render_title(ui, palette, layout.can_apply());
                     divider(ui, palette);
-                    render_sentences(
+                    let apply = render_sentences(
                         ui,
                         layout,
                         rect.height() - FIXED_HEIGHT - layout.llm_only_height(),
                     );
-                    divider(ui, palette);
                     let llm_only_action = layout
                         .llm_only
                         .as_ref()
                         .filter(|content| content.has_actions())
-                        .and_then(|content| render_llm_only_actions(ui, palette, content));
-                    render_buttons(ui, palette, layout.can_apply()).or(llm_only_action)
+                        .and_then(|content| {
+                            divider(ui, palette);
+                            render_llm_only_actions(ui, palette, content)
+                        });
+                    apply.then_some(PreviewAction::Apply).or(llm_only_action)
                 })
                 .inner
         });
@@ -228,17 +232,21 @@ pub fn render_fix_all_preview(
     (response.inner, response.response.rect)
 }
 
-fn render_title(ui: &mut egui::Ui, palette: &PopupPalette) {
+/// The title. While the sentences can be applied, it tells how.
+fn title(can_apply: bool) -> &'static str {
+    if can_apply {
+        "Fix all: click the text to apply"
+    } else {
+        "Fix all"
+    }
+}
+
+fn render_title(ui: &mut egui::Ui, palette: &PopupPalette, can_apply: bool) {
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(PREVIEW_WIDTH, TITLE_HEIGHT),
         egui::Sense::hover(),
     );
-    let label = single_line_galley(
-        ui,
-        "Fix all: check the changes",
-        13.0,
-        PREVIEW_WIDTH - 2.0 * PADDING,
-    );
+    let label = single_line_galley(ui, title(can_apply), 13.0, PREVIEW_WIDTH - 2.0 * PADDING);
     paint_text(
         ui.painter(),
         rect.left() + PADDING,
@@ -260,28 +268,43 @@ fn divider(ui: &mut egui::Ui, palette: &PopupPalette) {
     );
 }
 
-/// Draws the measured sentences in a scroll area of at most `max_height` points.
-fn render_sentences(ui: &mut egui::Ui, layout: &PreviewLayout, max_height: f32) {
+/// Draws the measured sentences in a scroll area of at most `max_height` points. Returns
+/// whether the user clicked them while they can be applied. A hover marks them.
+fn render_sentences(ui: &mut egui::Ui, layout: &PreviewLayout, max_height: f32) -> bool {
+    let can_apply = layout.can_apply() && !layout.sentences.is_empty();
     ui.add_space(PADDING);
-    egui::ScrollArea::vertical()
+    let clicked = egui::ScrollArea::vertical()
         .id_salt("harper-fix-all-preview-sentences")
         .max_height(max_height.max(0.0))
         .show(ui, |ui| {
-            for (index, galley) in layout.sentences.iter().enumerate() {
-                if index > 0 {
-                    ui.add_space(SENTENCE_GAP);
-                }
-                let (rect, _) = ui.allocate_exact_size(
-                    egui::vec2(PREVIEW_WIDTH, galley.size().y),
-                    egui::Sense::hover(),
-                );
-                ui.painter().galley(
-                    rect.min + egui::vec2(PADDING, 0.0),
-                    galley.clone(),
-                    PopupPalette::of(ui.ctx()).text,
+            let sense = if can_apply {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(PREVIEW_WIDTH, layout.sentences_height()), sense);
+            let palette = PopupPalette::of(ui.ctx());
+            if can_apply && response.hovered() {
+                ui.painter().rect_filled(
+                    rect.shrink2(egui::vec2(PADDING - HOVER_MARGIN, -HOVER_MARGIN)),
+                    egui::CornerRadius::same(6),
+                    palette.hover_background,
                 );
             }
-        });
+
+            let mut top = rect.top();
+            for galley in &layout.sentences {
+                ui.painter().galley(
+                    egui::pos2(rect.left() + PADDING, top),
+                    galley.clone(),
+                    palette.text,
+                );
+                top += galley.size().y + SENTENCE_GAP;
+            }
+            can_apply && response.clicked()
+        })
+        .inner;
     // PROTOTYPE: the LLM-only mode shows how many sentences the LLM still checks.
     if let Some(galley) = layout
         .llm_only
@@ -300,6 +323,7 @@ fn render_sentences(ui: &mut egui::Ui, layout: &PreviewLayout, max_height: f32) 
         );
     }
     ui.add_space(PADDING);
+    clicked
 }
 
 /// PROTOTYPE: draws "Fix this only" and "Add to dictionary" side by side at the left end of
@@ -339,48 +363,6 @@ fn render_llm_only_actions(
                 Some(PreviewAction::FixThisOnly)
             } else if add_to_dictionary {
                 Some(PreviewAction::AddToDictionary)
-            } else {
-                None
-            }
-        },
-    )
-    .inner
-}
-
-/// Draws "Apply" (when `can_apply`) and "Cancel" at the right end of the button row.
-fn render_buttons(
-    ui: &mut egui::Ui,
-    palette: &PopupPalette,
-    can_apply: bool,
-) -> Option<PreviewAction> {
-    ui.allocate_ui_with_layout(
-        egui::vec2(PREVIEW_WIDTH, BUTTON_ROW_HEIGHT),
-        egui::Layout::right_to_left(egui::Align::Center),
-        |ui| {
-            ui.set_min_size(egui::vec2(PREVIEW_WIDTH, BUTTON_ROW_HEIGHT));
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-            ui.add_space(PADDING - 6.0);
-
-            let apply = can_apply
-                && flyout_button(
-                    ui,
-                    ButtonContent::Text("Apply"),
-                    palette.dismiss_background,
-                    "Write these changes into the text field",
-                )
-                .clicked();
-            let cancel = flyout_button(
-                ui,
-                ButtonContent::Text("Cancel"),
-                palette.button_background,
-                "Close the preview without changes",
-            )
-            .clicked();
-
-            if apply {
-                Some(PreviewAction::Apply)
-            } else if cancel {
-                Some(PreviewAction::Cancel)
             } else {
                 None
             }
@@ -475,11 +457,14 @@ mod tests {
             false,
         );
 
-        assert_eq!(actions.card_height(), plain + ACTIONS_ROW_HEIGHT);
+        assert_eq!(
+            actions.card_height(),
+            plain + DIVIDER_WIDTH + ACTIONS_ROW_HEIGHT
+        );
         assert!(checking.card_height() > plain + SENTENCE_GAP);
         assert_eq!(
             both.card_height(),
-            checking.card_height() + ACTIONS_ROW_HEIGHT
+            checking.card_height() + DIVIDER_WIDTH + ACTIONS_ROW_HEIGHT
         );
         assert_eq!(
             llm_only_layout_of(1, None, None, false).card_height(),
@@ -488,7 +473,13 @@ mod tests {
     }
 
     #[test]
-    fn llm_only_preview_without_fixes_has_no_apply_button() {
+    fn the_title_tells_how_to_apply_only_when_the_sentences_can_be_applied() {
+        assert_eq!(title(true), "Fix all: click the text to apply");
+        assert_eq!(title(false), "Fix all");
+    }
+
+    #[test]
+    fn llm_only_preview_without_fixes_cannot_be_applied() {
         assert!(layout_of(0).can_apply());
         assert!(llm_only_layout_of(1, None, None, false).can_apply());
         assert!(
