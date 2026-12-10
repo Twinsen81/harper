@@ -13,7 +13,11 @@
 //!   gives no event. The settle time starts again when the field comes back after
 //!   [`AWAY_TIME`] without polls, so that the user can finish an edit after a switch to
 //!   another app.
-//! - Popup actions and "Fix all" ([`UserAction`]) end the tracking of their suggestions.
+//! - Popup actions and "Fix all" ([`UserAction`]) end the tracking of their suggestions. For
+//!   [`ENDED_TIME`] after the action, the same suggestions are not tracked again: the app can
+//!   need some polls to show the written text, and the overlay can show the old lints until
+//!   then. Without this, the written text would later give a second event for them, for
+//!   example `fixed_differently` after a "Fix all" that applied two fixes in one sentence.
 //! - Suggestions that disappear without an edit (for example after an edit of another word, or
 //!   after a new LLM check) give no event. When the polls of its field do not contain such a
 //!   suggestion for [`MISSING_TIME`], it is withdrawn: a later edit of its text, or an empty
@@ -49,6 +53,10 @@ pub const MISSING_TIME: Duration = Duration::from_secs(6);
 /// time and the missing time of its suggestions start again. It is longer than one read of a
 /// long text.
 pub const AWAY_TIME: Duration = Duration::from_secs(2);
+
+/// A suggestion that an action ended is not tracked again for this time. It is longer than
+/// the write of a long "Fix all" and the next LLM check of the written text.
+pub const ENDED_TIME: Duration = Duration::from_secs(10);
 
 /// The number of text fields that the tracker remembers. The oldest is forgotten first.
 const MAX_FIELDS: usize = 32;
@@ -128,6 +136,8 @@ pub struct Tracker {
     /// The most recently observed field is the last one.
     fields: Vec<Field>,
     shown: ShownKeys,
+    /// The suggestions that an action ended in the last [`ENDED_TIME`].
+    ended: EndedKeys,
 }
 
 impl Tracker {
@@ -146,7 +156,7 @@ impl Tracker {
             events.extend(field.follow_text(observation.text, now));
         }
 
-        events.extend(field.add_lints(&observation, &mut self.shown, now));
+        events.extend(field.add_lints(&observation, &mut self.shown, &self.ended, now));
         field.withdraw_missing(now);
         if now.duration_since(field.changed_at) >= SETTLE_TIME {
             events.extend(field.resolve());
@@ -158,6 +168,14 @@ impl Tracker {
     /// tracked anymore, and the tracker applies the written edits to its copy of the text, so
     /// that the next poll does not see them as manual edits.
     pub fn action(&mut self, action: &UserAction, now: Instant) -> Vec<Event> {
+        let events = self.action_events(action, now);
+        for info in events.iter().filter_map(ended_suggestion) {
+            self.ended.insert(suggestion_key(info), now);
+        }
+        events
+    }
+
+    fn action_events(&mut self, action: &UserAction, now: Instant) -> Vec<Event> {
         match action {
             UserAction::Applied {
                 rule_name,
@@ -242,14 +260,24 @@ impl Tracker {
     /// copy of the field with the text `source_text`. The items that the edits change are
     /// dropped without an event: an action replaced their text.
     fn apply_edits(&mut self, source_text: &str, edits: &[FixEdit], now: Instant) {
-        let Some(field) = self.field_with_text(source_text) else {
+        let Some(field) = self
+            .fields
+            .iter_mut()
+            .rev()
+            .find(|field| field.text == source_text)
+        else {
             return;
         };
 
+        let ended = &mut self.ended;
         field.items.retain(|item| {
-            !edits
+            let replaced = edits
                 .iter()
-                .any(|edit| overlaps(item.region, edit.span) || item.region == edit.span)
+                .any(|edit| overlaps(item.region, edit.span) || item.region == edit.span);
+            if replaced {
+                ended.insert(suggestion_key(&item.info), now);
+            }
+            !replaced
         });
 
         for edit in edits.iter().rev() {
@@ -435,6 +463,7 @@ impl Field {
         &mut self,
         observation: &Observation,
         shown: &mut ShownKeys,
+        ended: &EndedKeys,
         now: Instant,
     ) -> Vec<Event> {
         let unchanged = self.last_lints.as_ref().is_some_and(|(lints, hidden)| {
@@ -492,6 +521,9 @@ impl Field {
 
             let sentence = sentence_around(&chars, lint.span);
             let info = SuggestionInfo::new(&self.app, rule, lint, &chars, sentence, is_hidden);
+            if ended.contains(suggestion_key(&info), now) {
+                continue;
+            }
             if shown.insert(&info) {
                 events.push(Event::Shown(info.clone()));
             }
@@ -789,18 +821,7 @@ struct ShownKeys {
 impl ShownKeys {
     /// Adds the key of `info`. Returns whether it is new.
     fn insert(&mut self, info: &SuggestionInfo) -> bool {
-        let mut hasher = DefaultHasher::new();
-        (
-            &info.app,
-            &info.rule,
-            &info.sentence,
-            info.span.start,
-            info.span.end,
-            &info.suggestions,
-        )
-            .hash(&mut hasher);
-        let key = hasher.finish();
-
+        let key = suggestion_key(info);
         if !self.keys.insert(key) {
             return false;
         }
@@ -811,6 +832,53 @@ impl ShownKeys {
             self.keys.remove(&oldest);
         }
         true
+    }
+}
+
+/// The key of a suggestion: its app, rule, sentence, place in the sentence and suggestions.
+fn suggestion_key(info: &SuggestionInfo) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    (
+        &info.app,
+        &info.rule,
+        &info.sentence,
+        info.span.start,
+        info.span.end,
+        &info.suggestions,
+    )
+        .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The suggestion that an action event ends, if any.
+fn ended_suggestion(event: &Event) -> Option<&SuggestionInfo> {
+    match event {
+        Event::Applied { suggestion, .. } | Event::AddedToDictionary { suggestion, .. } => {
+            Some(suggestion)
+        }
+        Event::Ignored(suggestion) | Event::RuleDisabled(suggestion) => Some(suggestion),
+        _ => None,
+    }
+}
+
+/// The keys of the suggestions that an action ended, with the time of the action. A key
+/// counts for [`ENDED_TIME`].
+#[derive(Default)]
+struct EndedKeys {
+    keys: Vec<(u64, Instant)>,
+}
+
+impl EndedKeys {
+    fn insert(&mut self, key: u64, now: Instant) {
+        self.keys
+            .retain(|(old, at)| *old != key && now.duration_since(*at) < ENDED_TIME);
+        self.keys.push((key, now));
+    }
+
+    fn contains(&self, key: u64, now: Instant) -> bool {
+        self.keys
+            .iter()
+            .any(|(ended, at)| *ended == key && now.duration_since(*at) < ENDED_TIME)
     }
 }
 
@@ -1455,6 +1523,67 @@ mod tests {
         let fixed = "I saw the cat and we went home.";
         assert!(session.poll(1, fixed, &[]).is_empty());
         assert!(session.settle(1, fixed).is_empty());
+    }
+
+    #[test]
+    fn fix_all_of_two_fixes_in_one_sentence_gives_no_second_event_when_the_old_text_comes_back() {
+        // The case from the log: "Fix all" moves "a few times" with two LLM fixes. The app shows
+        // the written text only after some polls, and until then the overlay shows the old
+        // lints on the old text.
+        let text = "run a few times the tests job on the pr.";
+        let remove = lint_on(text, " a few times", 0, &[Suggestion::Remove]);
+        let insert = lint_on(text, "job", 0, &[replace("job a few times")]);
+        let lints = [("LocalLlm", remove.clone()), ("LocalLlm", insert.clone())];
+        let mut session = Session::new();
+        assert_eq!(names(&session.poll(1, text, &lints)), ["shown", "shown"]);
+
+        let parts = vec![
+            FixEdit {
+                span: remove.span,
+                text: String::new(),
+            },
+            FixEdit {
+                span: insert.span,
+                text: "job a few times".to_owned(),
+            },
+        ];
+        let edits = vec![LineEdit {
+            combined: FixEdit {
+                span: Span::new(remove.span.start, insert.span.end),
+                text: " the tests job a few times".to_owned(),
+            },
+            parts,
+        }];
+        let events = session.action(UserAction::FixAll {
+            source_text: text.to_owned(),
+            result: FixAllResult::Written(edits),
+        });
+        assert_eq!(names(&events), ["fix_all", "applied", "applied"]);
+
+        let fixed = "run the tests job a few times on the pr.";
+        let mut later = session.wait(1, text, &lints, Duration::from_millis(300));
+        later.extend(session.poll(1, fixed, &[]));
+        later.extend(session.settle(1, fixed));
+        assert!(later.is_empty(), "{:?}", names(&later));
+    }
+
+    #[test]
+    fn a_suggestion_ended_by_an_action_is_tracked_again_after_the_ended_time() {
+        let mut session = Session::new();
+        let (rule, lint) = teh();
+        session.poll(1, TEXT, &[teh()]);
+        session.action(UserAction::Ignored {
+            rule_name: rule.to_owned(),
+            lint,
+            source_text: TEXT.to_owned(),
+        });
+
+        assert!(session.wait(1, TEXT, &[teh()], ENDED_TIME / 2).is_empty());
+        session.now += ENDED_TIME;
+        session.poll(1, TEXT, &[teh()]);
+        let edited = "I saw tha cat. We go home now.";
+        session.poll(1, edited, &[]);
+        assert_eq!(names(&session.settle(1, edited)), ["fixed_differently"]);
     }
 
     #[test]
