@@ -11,7 +11,7 @@ use super::ax_walk::{WalkTotals, millis};
 
 /// The shortest time between two log lines for one app. The polls run every 16 ms, so a line per
 /// poll would fill the log.
-pub const COST_LOG_INTERVAL: Duration = Duration::from_secs(60);
+const COST_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// One poll of an app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl AppCost {
             .unwrap_or_default();
 
         format!(
-            "Accessibility cost for {app} in the last {:.0} s: {} polls ({} without a read), poll time mean {:.2} ms, max {:.2} ms; {} walks, elements visited mean {:.1}, max {}, walk time mean {:.2} ms, max {:.2} ms; {} walks hit a limit{last_limit}",
+            "Accessibility cost for {app} in the last {:.0} s: {} polls ({} without a read), poll time mean {:.2} ms, max {:.2} ms; {} walks, elements visited mean {:.1}, max {}, walk time with visits mean {:.2} ms, max {:.2} ms; {} walks hit a limit{last_limit}",
             window.as_secs_f64(),
             self.polls,
             self.skipped,
@@ -193,7 +193,7 @@ mod tests {
 
         assert_eq!(
             line,
-            "Accessibility cost for com.google.Chrome in the last 60 s: 3 polls (1 without a read), poll time mean 3.00 ms, max 4.00 ms; 2 walks, elements visited mean 2000.0, max 3000, walk time mean 15.00 ms, max 20.00 ms; 0 walks hit a limit"
+            "Accessibility cost for com.google.Chrome in the last 60 s: 3 polls (1 without a read), poll time mean 3.00 ms, max 4.00 ms; 2 walks, elements visited mean 2000.0, max 3000, walk time with visits mean 15.00 ms, max 20.00 ms; 0 walks hit a limit"
         );
         assert_eq!(
             log.record(

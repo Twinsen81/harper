@@ -15,7 +15,7 @@ use std::{
 };
 
 use super::accessibility_text::{
-    cf_type_to_string, element_rect_for_text_range_with_fallback, is_supported_text_element,
+    TextRangeBounds, cf_type_to_string, is_supported_text_element,
     probe_element_rect_for_text_range,
 };
 use super::ax_walk::{WalkFlow, WalkScope, walk_ax_tree};
@@ -263,7 +263,7 @@ impl AccessibilityActivationProbe {
                 false
             } else {
                 probe_element_rect_for_text_range(element, 0, 1).has_usable_text_metrics()
-                    || element_rect_for_text_range_with_fallback(element, &string, 0, 1).is_some()
+                    || TextRangeBounds::new(element, &string).rect(0, 1).is_some()
             };
 
             if bounds_usable {

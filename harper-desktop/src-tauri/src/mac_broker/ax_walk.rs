@@ -25,18 +25,27 @@ pub struct WalkLimits {
 }
 
 /// The limits for a walk from the application element. Normal windows have much fewer elements.
-pub const APPLICATION_WALK_LIMITS: WalkLimits = WalkLimits {
+const APPLICATION_WALK_LIMITS: WalkLimits = WalkLimits {
     max_depth: 256,
     max_elements: 20_000,
     time_budget: Duration::from_millis(50),
 };
 
-/// The limits for a walk from one element: the focused element, or a text element. Normal text
-/// fields and their containers have much fewer elements.
-pub const ELEMENT_WALK_LIMITS: WalkLimits = WalkLimits {
+/// The limits for a walk from one element: the focused element, or a text element in the
+/// activation check. Normal text fields and their containers have much fewer elements.
+const ELEMENT_WALK_LIMITS: WalkLimits = WalkLimits {
     max_depth: 256,
     max_elements: 1_000,
     time_budget: Duration::from_millis(50),
+};
+
+/// The limits for the walk over the static texts in a text element (the bounds fallback for
+/// Electron editors). A long text has one or more static texts per paragraph, and lints at the
+/// end of the text need all of them. The walk runs once per read of the text, not once per lint.
+const TEXT_DESCENDANT_WALK_LIMITS: WalkLimits = WalkLimits {
+    max_depth: 256,
+    max_elements: 20_000,
+    time_budget: Duration::from_millis(200),
 };
 
 /// Where a walk starts. It selects the limits of the walk.
@@ -46,14 +55,17 @@ pub enum WalkScope {
     Application,
     /// The walk starts at one element: the focused element, or a text element.
     Element,
+    /// The walk collects the static texts in a text element.
+    TextDescendants,
 }
 
 impl WalkScope {
     /// The limits of a walk with this scope.
-    pub fn limits(self) -> WalkLimits {
+    fn limits(self) -> WalkLimits {
         match self {
             Self::Application => APPLICATION_WALK_LIMITS,
             Self::Element => ELEMENT_WALK_LIMITS,
+            Self::TextDescendants => TEXT_DESCENDANT_WALK_LIMITS,
         }
     }
 }
@@ -80,7 +92,8 @@ pub struct WalkReport {
     pub time_limited: bool,
     /// The number of elements that were found again (a cycle or a shared child) and skipped.
     pub repeated: usize,
-    /// The time of the walk, with the time of the visits.
+    /// The time of the walk with the time of its visits. A visit can lint the text and run a
+    /// nested walk (the static text fallback); the nested walk also has its own time.
     pub elapsed: Duration,
 }
 
@@ -151,6 +164,18 @@ pub fn walk_tree<N: PartialEq>(
     report
 }
 
+/// [`walk_tree`] with the limits of `scope`.
+pub fn walk_tree_in_scope<N: PartialEq>(
+    root: N,
+    scope: WalkScope,
+    children: impl FnMut(&N) -> Vec<N>,
+    key: impl Fn(&N) -> u64,
+    visit: impl FnMut(&N) -> WalkFlow,
+    clock: impl Fn() -> Instant,
+) -> WalkReport {
+    walk_tree(root, scope.limits(), children, key, visit, clock)
+}
+
 /// Walks the Accessibility tree at `root` with the limits of `scope`, and adds the walk to the
 /// walk totals of the current poll (see [`take_walk_totals`]). `site` names the walk in the log.
 pub fn walk_ax_tree(
@@ -159,17 +184,16 @@ pub fn walk_ax_tree(
     site: &str,
     visit: impl FnMut(&AXUIElement) -> WalkFlow,
 ) -> WalkReport {
-    let limits = scope.limits();
-    let report = walk_tree(
+    let report = walk_tree_in_scope(
         root.clone(),
-        limits,
+        scope,
         ax_children,
         ax_hash,
         visit,
         Instant::now,
     );
 
-    WALK_TOTALS.with_borrow_mut(|totals| totals.add(site, &report, limits));
+    WALK_TOTALS.with_borrow_mut(|totals| totals.add(site, &report, scope.limits()));
 
     report
 }
@@ -183,9 +207,10 @@ pub struct WalkTotals {
     pub elements: usize,
     /// The most visited elements in one walk.
     pub max_elements: usize,
-    /// The time of all walks.
+    /// The time of all walks with their visits (see [`WalkReport::elapsed`]). The time of a
+    /// nested walk counts in its own walk and in the outer walk.
     pub time: Duration,
-    /// The longest walk.
+    /// The longest walk with its visits.
     pub max_time: Duration,
     /// The number of walks that hit a limit or skipped a repeated element.
     pub limited: usize,
@@ -223,7 +248,9 @@ impl WalkTotals {
 
 thread_local! {
     /// The walks since the last [`take_walk_totals`] call. All walks run on the highlighter's
-    /// main thread, inside one poll, also the walks deep inside the text reads.
+    /// main thread, inside one poll, also the walks deep inside the text reads, so a return
+    /// value would have to go through every text read. The owner is `MacBroker::read_boxes`: it
+    /// is the only caller of [`take_walk_totals`], at the start and at the end of each poll.
     static WALK_TOTALS: RefCell<WalkTotals> = RefCell::default();
 }
 
@@ -249,7 +276,7 @@ fn ax_hash(element: &AXUIElement) -> u64 {
 fn limit_message(site: &str, report: &WalkReport, limits: WalkLimits) -> Option<String> {
     report.hit_limits().then(|| {
         format!(
-            "Accessibility walk ({site}) stopped at its limits: {} elements visited in {:.1} ms, depth limit {} reached: {}, element limit {} reached: {}, time limit {} ms reached: {}, repeated elements skipped: {}",
+            "Accessibility walk ({site}) stopped at its limits: {} elements visited, walk time with visits {:.1} ms, depth limit {} reached: {}, element limit {} reached: {}, time limit {} ms reached: {}, repeated elements skipped: {}",
             report.visited,
             millis(report.elapsed),
             limits.max_depth,
@@ -519,9 +546,14 @@ mod tests {
     fn element_walk_limits_are_much_lower_than_application_walk_limits() {
         assert_eq!(WalkScope::Application.limits(), APPLICATION_WALK_LIMITS);
         assert_eq!(WalkScope::Element.limits(), ELEMENT_WALK_LIMITS);
+        assert_eq!(
+            WalkScope::TextDescendants.limits(),
+            TEXT_DESCENDANT_WALK_LIMITS
+        );
         const {
             assert!(ELEMENT_WALK_LIMITS.max_elements * 10 <= APPLICATION_WALK_LIMITS.max_elements);
         }
+        // The text descendant walk runs once per text read, so it may take longer.
         for limits in [ELEMENT_WALK_LIMITS, APPLICATION_WALK_LIMITS] {
             assert!(limits.time_budget >= Duration::from_millis(20));
             assert!(limits.time_budget <= Duration::from_millis(50));
@@ -536,7 +568,7 @@ mod tests {
 
         let message = limit_message("test", &report, SMALL).expect("a log line");
 
-        assert!(message.contains("4 elements visited in 60.0 ms"));
+        assert!(message.contains("4 elements visited, walk time with visits 60.0 ms"));
         assert!(message.contains("time limit 50 ms reached: true"));
     }
 
