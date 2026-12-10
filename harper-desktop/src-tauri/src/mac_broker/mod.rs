@@ -4,9 +4,11 @@ mod accessibility_text;
 mod app_catalog;
 mod app_icons;
 mod appearance;
+mod ax_cost;
 mod ax_walk;
 mod core_foundation_utilities;
 mod field_ids;
+mod focus_read;
 mod focused_target;
 mod focused_window_pid;
 mod input_state;
@@ -50,14 +52,16 @@ pub use self::appearance::system_theme;
 
 use self::accessibility_activation::{
     ACCESSIBILITY_ACTIVATION_RETRY_INTERVAL, AccessibilityActivationState,
-    AccessibilityActivationStatus, AccessibilityActivationVerification,
+    AccessibilityActivationStatus, AccessibilityActivationVerification, VerifiedProcesses,
     accessibility_activation_verification_retry_interval,
     is_unsupported_accessibility_activation_error, release_accessibility_activation,
     set_enhanced_user_interface_preserving_previous, verify_accessibility_activation,
 };
-use self::accessibility_text::{RectCollector, TextObservation};
+use self::accessibility_text::{RectCollector, TextObservation, is_supported_text_element};
+use self::ax_cost::{AxCostLog, PollCost};
 use self::core_foundation_utilities::ax_element_attribute;
 use self::field_ids::FieldIds;
+use self::focus_read::{FocusRead, IdleFocus, app_kind, focus_read, reads_less_often, skip_read};
 use self::focused_target::FocusedTarget;
 use self::screenshot::ScreenshotPoll;
 use self::shown_target::ShownTarget;
@@ -83,6 +87,13 @@ pub struct MacBroker {
     text_handler: std::sync::Arc<text_handler::RoutingTextHandler>,
     window_movement: Option<WindowMovementState>,
     accessibility_activation: Option<AccessibilityActivationState>,
+    /// The processes whose activation check succeeded, so it does not run again for them.
+    verified_processes: VerifiedProcesses,
+    /// The last read of an app that had no text to check (see [`focus_read::reads_less_often`]).
+    /// While it is recent, the polls of that app skip the Accessibility read.
+    idle_focus: Option<IdleFocus>,
+    /// The cost of the Accessibility reads per app, for the log.
+    ax_cost: AxCostLog,
     screenshot_poll: ScreenshotPoll,
     /// The target of the lints that `get_boxes` returned last. Wrapped like `last_focused` and
     /// created on the first `get_boxes` call, so only the highlighter thread holds it.
@@ -107,6 +118,9 @@ impl MacBroker {
             text_handler: Default::default(),
             window_movement: None,
             accessibility_activation: None,
+            verified_processes: VerifiedProcesses::default(),
+            idle_focus: None,
+            ax_cost: AxCostLog::default(),
             screenshot_poll: ScreenshotPoll::new(Instant::now()),
             shown_target: None,
             text_observation: None,
@@ -168,11 +182,15 @@ impl MacBroker {
     }
 
     /// Activates the focused app and waits until text range bounds are usable.
+    ///
+    /// `check_root` is the root that this poll reads and what it reads there. The activation
+    /// check walks only from that root, and only when the poll walks it too.
     fn ensure_accessibility_activation(
         &mut self,
         pid: pid_t,
         bundle_id: &str,
         app: &AXUIElement,
+        check_root: Option<(&AXUIElement, FocusRead)>,
     ) -> bool {
         let needs_new_activation = match &self.accessibility_activation {
             Some(state) => state.pid != pid || state.bundle_id != bundle_id,
@@ -203,12 +221,29 @@ impl MacBroker {
                     return false;
                 }
 
-                let verification = verify_accessibility_activation(app);
+                if self.verified_processes.contains(pid, bundle_id) {
+                    eprintln!(
+                        "Accessibility activation for {bundle_id} pid {pid} was verified before; no new check"
+                    );
+                    if let Some(state) = &mut self.accessibility_activation {
+                        state.status = AccessibilityActivationStatus::Ready;
+                    }
+                    return true;
+                }
+
+                // Without a root to walk (a web browser without an editable focused element),
+                // the check waits for a poll that reads text.
+                let Some((root, FocusRead::Walk(scope))) = check_root else {
+                    return false;
+                };
+
+                let verification = verify_accessibility_activation(root, scope);
 
                 if verification == AccessibilityActivationVerification::FoundTextRangeBounds {
                     eprintln!(
                         "Accessibility activation verified for {bundle_id} pid {pid}: {verification:?}"
                     );
+                    self.verified_processes.insert(pid, bundle_id);
                     if let Some(state) = &mut self.accessibility_activation {
                         state.status = AccessibilityActivationStatus::Ready;
                     }
@@ -322,6 +357,10 @@ impl MacBroker {
         &mut self,
         lint_text: &mut LintCallback,
     ) -> (Option<FocusedTarget>, Option<Vec<ActionableLint>>) {
+        let started = Instant::now();
+        // Only the walks of this poll count for its cost.
+        ax_walk::take_walk_totals();
+
         let focused_pid = match focused_window_pid::focused_window_pid() {
             Ok(pid) => pid,
             Err(err) => {
@@ -331,6 +370,18 @@ impl MacBroker {
                 return (None, None);
             }
         };
+
+        // An app that had no text to check at the last read (a web browser without an editable
+        // focused element, or an Electron editor without a text element) has an empty result
+        // until the interval is over or another app has the focus.
+        if skip_read(self.idle_focus, focused_pid, started) {
+            if let Ok(Some(app)) = bundle_identifier_for_pid(focused_pid) {
+                self.record_poll_cost(&app, started, true);
+            }
+            return (self.last_focused.as_deref().cloned(), Some(Vec::new()));
+        }
+        self.idle_focus = None;
+
         let Some(target) = self.resolve_target(focused_pid, |pid| {
             ax_element_attribute(&AXUIElement::application(pid), kAXFocusedUIElementAttribute).ok()
         }) else {
@@ -361,34 +412,94 @@ impl MacBroker {
             return (Some(target), Some(Vec::new()));
         }
 
+        let boxes = self.read_app_boxes(&target, focused_pid, &bundle_identifier, lint_text);
+        self.record_poll_cost(&bundle_identifier, started, false);
+
+        (Some(target), boxes)
+    }
+
+    /// Reads the lint boxes of `target` in the app with `bundle_id`, an app with the
+    /// integration on. The result means the same as in [`Self::read_boxes`].
+    fn read_app_boxes(
+        &mut self,
+        target: &FocusedTarget,
+        focused_pid: pid_t,
+        bundle_id: &str,
+        lint_text: &mut LintCallback,
+    ) -> Option<Vec<ActionableLint>> {
+        let pid = target.pid;
+
         // Hide highlights while window is moving to avoid "sliding" behavior.
         if self.window_is_moving(pid) {
-            return (Some(target), Some(Vec::new()));
+            return Some(Vec::new());
         }
 
-        let el = AXUIElement::application(pid);
-        if !self.ensure_accessibility_activation(pid, &bundle_identifier, &el) {
-            return (Some(target), None);
-        }
-
-        let Some(focused) = target.traversal_root(focused_pid == std::process::id() as pid_t)
-        else {
-            return (Some(target), Some(Vec::new()));
-        };
-
-        let collector = RectCollector::new(
-            lint_text,
-            pid,
-            bundle_identifier.into(),
-            self.text_handler.clone(),
-            self.text_observation.as_deref_mut(),
-        );
-
-        ax_walk::walk_ax_tree(&focused, "focused element", |element| {
-            collector.visit(element)
+        let kind = app_kind(bundle_id);
+        let root = target.traversal_root(focused_pid == std::process::id() as pid_t);
+        let read = root.as_ref().map(|root| {
+            focus_read(kind, target.element.is_none(), || {
+                is_supported_text_element(root)
+            })
         });
 
-        (Some(target), collector.unwrap_rects())
+        let app = AXUIElement::application(pid);
+        let activated =
+            self.ensure_accessibility_activation(pid, bundle_id, &app, root.as_ref().zip(read));
+
+        match (root, read) {
+            (_, Some(FocusRead::Skip)) => {
+                self.read_less_often(focused_pid);
+                Some(Vec::new())
+            }
+            _ if !activated => None,
+            (Some(root), Some(FocusRead::Walk(scope))) => {
+                let collector = RectCollector::new(
+                    lint_text,
+                    pid,
+                    bundle_id.into(),
+                    self.text_handler.clone(),
+                    self.text_observation.as_deref_mut(),
+                );
+
+                ax_walk::walk_ax_tree(&root, scope, "focused element", |element| {
+                    collector.visit(element)
+                });
+
+                let saw_text_element = collector.saw_text_element();
+                let boxes = collector.unwrap_rects();
+                if reads_less_often(kind, FocusRead::Walk(scope), saw_text_element) {
+                    self.read_less_often(focused_pid);
+                }
+                boxes
+            }
+            _ => Some(Vec::new()),
+        }
+    }
+
+    /// Skips the Accessibility reads of the app with the focused window `focused_pid` for a
+    /// while, because this read found no text to check.
+    fn read_less_often(&mut self, focused_pid: pid_t) {
+        self.idle_focus = Some(IdleFocus {
+            pid: focused_pid,
+            read_at: Instant::now(),
+        });
+    }
+
+    /// Adds the poll that started at `started` to the cost log of `app`, with the walks in it,
+    /// and writes the log line when one is due.
+    fn record_poll_cost(&mut self, app: &str, started: Instant, skipped: bool) {
+        let now = Instant::now();
+        let poll = PollCost {
+            time: now.duration_since(started),
+            skipped,
+        };
+
+        if let Some(line) = self
+            .ax_cost
+            .record(app, poll, ax_walk::take_walk_totals(), now)
+        {
+            eprintln!("{line}");
+        }
     }
 }
 

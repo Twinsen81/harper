@@ -12,10 +12,11 @@ use core::{ffi::c_void, mem::MaybeUninit};
 use core_foundation::base::{CFRange, CFType, TCFType};
 use core_foundation::string::CFString;
 use objc2_foundation::NSRect;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     ptr,
 };
 
@@ -23,7 +24,7 @@ use crate::os_broker::{ObservedText, TextObserver};
 use crate::rect::{ActionableLint, FixAllWriter, Rect};
 
 use super::LintCallback;
-use super::ax_walk::{WalkFlow, walk_ax_tree};
+use super::ax_walk::{WalkFlow, WalkScope, walk_ax_tree};
 use super::field_ids::FieldIds;
 
 /// PROTOTYPE: the observer of the linted text fields and the ids of the fields (see
@@ -153,16 +154,21 @@ pub struct RectCollector<'a> {
     handler: Arc<dyn TextHandler>,
     expected_rect_count: Cell<usize>,
     read_failed: Cell<bool>,
+    /// The walk visited a supported text element (also when its text could not be read).
+    saw_text_element: Cell<bool>,
     lint_text: RefCell<&'a mut LintCallback<'a>>,
     observation: Option<RefCell<&'a mut TextObservation>>,
 }
 
 impl RectCollector<'_> {
-    /// Reads and lints one element of the walk when it is a supported text element.
+    /// Reads and lints one element of the walk when it is a supported text element. The walk
+    /// stops after the first text element that could be read: it is the focused field, or the
+    /// first field below the focused element.
     pub fn visit(&self, element: &AXUIElement) -> WalkFlow {
         if !is_supported_text_element(element) {
             return WalkFlow::Continue;
         }
+        self.saw_text_element.set(true);
 
         let target = TextTarget {
             pid: self.pid,
@@ -191,18 +197,14 @@ impl RectCollector<'_> {
             }
         }
         let fix_all_writer = fix_all_writer(&target, &string, &self.handler);
+        let bounds = TextRangeBounds::new(element, &string);
 
         for (rule_name, lints) in organized_lints {
             for lint in lints {
                 self.expected_rect_count
                     .set(self.expected_rect_count.get() + 1);
 
-                if let Some(rect) = element_rect_for_text_range_with_fallback(
-                    element,
-                    &string,
-                    lint.span.start,
-                    lint.span.len(),
-                ) {
+                if let Some(rect) = bounds.rect(lint.span.start, lint.span.len()) {
                     let target = target.clone();
                     let source_text = string.clone();
                     let suggestion_source_text = string.clone();
@@ -232,7 +234,7 @@ impl RectCollector<'_> {
             }
         }
 
-        WalkFlow::Continue
+        WalkFlow::Exit
     }
 }
 
@@ -251,9 +253,15 @@ impl<'a> RectCollector<'a> {
             rects: RefCell::new(Vec::new()),
             expected_rect_count: Cell::new(0),
             read_failed: Cell::new(false),
+            saw_text_element: Cell::new(false),
             lint_text: RefCell::new(lint_text),
             observation: observation.map(RefCell::new),
         }
+    }
+
+    /// Returns whether the walk visited a supported text element.
+    pub fn saw_text_element(&self) -> bool {
+        self.saw_text_element.get()
     }
 
     pub fn unwrap_rects(self) -> Option<Vec<ActionableLint>> {
@@ -300,41 +308,97 @@ fn is_supported_text_role(role: &str) -> bool {
     matches!(role, "AXTextArea" | "AXTextField")
 }
 
-/// Collects `AXStaticText` descendants with their string values.
+/// Finds the bounds of text ranges in one text element.
 ///
-/// Chromium-based apps (e.g. Slack) report degenerate `AXBoundsForRange`
-/// rects on the editable `AXTextArea` wrapper but expose usable bounds on the
-/// `AXStaticText` leaf nodes inside it.
-struct StaticTextCollector {
-    texts: RefCell<Vec<(AXUIElement, String)>>,
+/// Chromium-based apps (e.g. Slack) report degenerate `AXBoundsForRange` rects on the editable
+/// `AXTextArea` wrapper but expose usable bounds on the `AXStaticText` leaf nodes inside it. The
+/// leaves are collected on the first range that needs them, and only once, so a read of the text
+/// walks the element at most once and not once per lint.
+pub struct TextRangeBounds<'a> {
+    element: &'a AXUIElement,
+    full_chars: Vec<char>,
+    static_texts: OnceCell<Vec<(AXUIElement, Range<usize>)>>,
 }
 
-impl StaticTextCollector {
-    fn new() -> Self {
+impl<'a> TextRangeBounds<'a> {
+    /// Creates the bounds finder for `element` with the text `full_text`.
+    pub fn new(element: &'a AXUIElement, full_text: &str) -> Self {
         Self {
-            texts: RefCell::new(Vec::new()),
+            element,
+            full_chars: full_text.chars().collect(),
+            static_texts: OnceCell::new(),
         }
     }
 
-    fn into_texts(self) -> Vec<(AXUIElement, String)> {
-        self.texts.into_inner()
+    /// The bounds of `length` chars at `start_index`, from the element itself or from the
+    /// static text that contains the range.
+    pub fn rect(&self, start_index: usize, length: usize) -> Option<Rect> {
+        if let Ok(Some(rect)) =
+            element_rect_for_text_range(self.element, start_index as isize, length as isize)
+        {
+            return Some(rect);
+        }
+
+        self.static_texts
+            .get_or_init(|| static_texts(self.element, &self.full_chars))
+            .iter()
+            .filter(|(_, range)| start_index >= range.start && start_index + length <= range.end)
+            .find_map(|(child, range)| {
+                element_rect_for_text_range(
+                    child,
+                    (start_index - range.start) as isize,
+                    length as isize,
+                )
+                .ok()
+                .flatten()
+            })
     }
 }
 
-impl StaticTextCollector {
-    /// Collects one element of the walk when it is a non-empty `AXStaticText`.
-    fn visit(&self, element: &AXUIElement) -> WalkFlow {
-        if let Ok(role) = element.role()
-            && role == "AXStaticText"
-            && let Ok(value) = element.value()
-            && let Some(string) = cf_type_to_string(&value)
-            && !string.is_empty()
-        {
-            self.texts.borrow_mut().push((element.clone(), string));
-        }
+/// The non-empty `AXStaticText` descendants of `element`, located in `full_chars`.
+fn static_texts(element: &AXUIElement, full_chars: &[char]) -> Vec<(AXUIElement, Range<usize>)> {
+    let mut texts = Vec::new();
+    walk_ax_tree(
+        element,
+        WalkScope::TextDescendants,
+        "static text fallback",
+        |child| {
+            if let Some(text) = static_text(child) {
+                texts.push((child.clone(), text));
+            }
+            WalkFlow::Continue
+        },
+    );
 
-        WalkFlow::Continue
+    locate_texts(full_chars, texts)
+}
+
+/// The text of `element` when it is a non-empty `AXStaticText`.
+fn static_text(element: &AXUIElement) -> Option<String> {
+    let role = element.role().ok()?;
+    if role != "AXStaticText" {
+        return None;
     }
+
+    let value = element.value().ok()?;
+    cf_type_to_string(&value).filter(|text| !text.is_empty())
+}
+
+/// Locates each text in `full_chars`, in order. Each text is searched after the end of the
+/// previous located text, to absorb any separators the parent inserts between children. A text
+/// that is not found is left out.
+fn locate_texts<N>(full_chars: &[char], texts: Vec<(N, String)>) -> Vec<(N, Range<usize>)> {
+    let mut cursor = 0usize;
+
+    texts
+        .into_iter()
+        .filter_map(|(node, text)| {
+            let chars: Vec<char> = text.chars().collect();
+            let start = find_char_subslice(full_chars, &chars, cursor)?;
+            cursor = start + chars.len();
+            Some((node, start..cursor))
+        })
+        .collect()
 }
 
 /// Finds `needle` within `haystack` starting at char offset `from`.
@@ -345,54 +409,6 @@ fn find_char_subslice(haystack: &[char], needle: &[char], from: usize) -> Option
 
     let end = haystack.len() - needle.len();
     (from..=end).find(|&i| haystack[i..i + needle.len()] == *needle)
-}
-
-/// Resolves text-range bounds, falling back to `AXStaticText` descendants
-/// when the element itself reports unusable bounds (Chromium-based apps).
-pub fn element_rect_for_text_range_with_fallback(
-    element: &AXUIElement,
-    full_text: &str,
-    start_index: usize,
-    length: usize,
-) -> Option<Rect> {
-    if let Ok(Some(rect)) =
-        element_rect_for_text_range(element, start_index as isize, length as isize)
-    {
-        return Some(rect);
-    }
-
-    let collector = StaticTextCollector::new();
-    walk_ax_tree(element, "static text fallback", |child| {
-        collector.visit(child)
-    });
-
-    let full_chars: Vec<char> = full_text.chars().collect();
-    let mut cursor = 0usize;
-
-    for (child, child_text) in collector.into_texts() {
-        let child_chars: Vec<char> = child_text.chars().collect();
-        // Locate this child's text within the parent value, starting at the
-        // cursor, to absorb any separators the parent inserts between children.
-        let Some(child_start) = find_char_subslice(&full_chars, &child_chars, cursor) else {
-            continue;
-        };
-        let child_end = child_start + child_chars.len();
-
-        if start_index >= child_start
-            && start_index + length <= child_end
-            && let Ok(Some(rect)) = element_rect_for_text_range(
-                &child,
-                (start_index - child_start) as isize,
-                length as isize,
-            )
-        {
-            return Some(rect);
-        }
-
-        cursor = child_end;
-    }
-
-    None
 }
 
 fn element_rect_for_text_range(
@@ -411,7 +427,9 @@ fn element_rect_for_text_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mac_broker::ax_walk::walk_tree_in_scope;
     use crate::rect::Rect;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn supported_text_roles_include_text_area_and_text_field() {
@@ -436,6 +454,113 @@ mod tests {
         assert_eq!(find_char_subslice(&haystack, &needle, 9), None);
         assert_eq!(find_char_subslice(&haystack, &[], 0), None);
         assert_eq!(find_char_subslice(&[], &needle, 0), None);
+    }
+
+    /// A text element with `count` static texts ("word0", "word1", ...), separated by spaces in
+    /// the full text, as in an Electron editor with one static text per paragraph.
+    fn long_text(count: u32) -> (Vec<Vec<u32>>, String) {
+        let tree = std::iter::once((1..=count).collect())
+            .chain((1..=count).map(|_| Vec::new()))
+            .collect();
+        let full_text = (1..=count)
+            .map(|node| format!("word{node}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        (tree, full_text)
+    }
+
+    /// Collects the static texts of the fake text element (node 0) like [`static_texts`], with a
+    /// clock that advances by `per_element` for each visited element.
+    fn fake_static_texts(
+        tree: &[Vec<u32>],
+        full_text: &str,
+        scope: WalkScope,
+        per_element: Duration,
+    ) -> (
+        Vec<(u32, Range<usize>)>,
+        crate::mac_broker::ax_walk::WalkReport,
+    ) {
+        let start = Instant::now();
+        let calls = Cell::new(0u32);
+        let mut texts = Vec::new();
+
+        let report = walk_tree_in_scope(
+            0u32,
+            scope,
+            |node| tree[*node as usize].clone(),
+            |node| u64::from(*node),
+            |node| {
+                if *node > 0 {
+                    texts.push((*node, format!("word{node}")));
+                }
+                WalkFlow::Continue
+            },
+            || {
+                calls.set(calls.get() + 1);
+                start + per_element * calls.get()
+            },
+        );
+
+        let full_chars: Vec<char> = full_text.chars().collect();
+        (locate_texts(&full_chars, texts), report)
+    }
+
+    #[test]
+    fn static_text_fallback_finds_the_late_text_of_a_long_text() {
+        let count = 3_000;
+        let (tree, full_text) = long_text(count);
+
+        // 0.05 ms per element: 3,001 elements take about 150 ms.
+        let (texts, report) = fake_static_texts(
+            &tree,
+            &full_text,
+            WalkScope::TextDescendants,
+            Duration::from_micros(50),
+        );
+
+        assert!(!report.element_limited);
+        assert!(!report.time_limited);
+        assert_eq!(report.visited, count as usize + 1);
+        assert_eq!(texts.len(), count as usize);
+        let (last, range) = texts.last().expect("the last static text");
+        assert_eq!(*last, count);
+        let full_chars: Vec<char> = full_text.chars().collect();
+        assert_eq!(
+            full_chars[range.clone()].iter().collect::<String>(),
+            format!("word{count}")
+        );
+        assert_eq!(range.end, full_chars.len());
+    }
+
+    #[test]
+    fn element_limits_would_cut_the_static_text_fallback() {
+        let (tree, full_text) = long_text(3_000);
+
+        let (texts, report) = fake_static_texts(
+            &tree,
+            &full_text,
+            WalkScope::Element,
+            Duration::from_micros(50),
+        );
+
+        assert!(report.element_limited || report.time_limited);
+        assert!(texts.len() < 1_000);
+    }
+
+    #[test]
+    fn located_texts_skip_separators_and_missing_texts() {
+        let full_chars: Vec<char> = "one\ntwo two".chars().collect();
+        let texts = vec![
+            (1, "one".to_string()),
+            (2, "missing".to_string()),
+            (3, "two".to_string()),
+            (4, "two".to_string()),
+        ];
+
+        assert_eq!(
+            locate_texts(&full_chars, texts),
+            vec![(1, 0..3), (3, 4..7), (4, 8..11)]
+        );
     }
 
     #[test]
