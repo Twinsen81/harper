@@ -496,6 +496,45 @@ mod tests {
         );
     }
 
+    /// The width of the "Fix this only" and "Add to dictionary" row with `label`, drawn with the
+    /// overlay fonts.
+    fn actions_row_width(label: &str) -> f32 {
+        let context = crate::highlighter::fonts::context();
+        let content = LlmOnlyContent {
+            checking: None,
+            fix_this_only: Some(label.to_owned()),
+            add_to_dictionary: true,
+        };
+        let mut width = 0.0;
+        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            let row = ui.horizontal(|ui| {
+                render_llm_only_actions(ui, &super::super::palette::LIGHT, &content);
+            });
+            width = row.response.rect.width();
+        });
+        width
+    }
+
+    #[test]
+    fn the_longest_fix_this_only_label_fits_the_preview_with_add_to_dictionary() {
+        let source: String = "W".repeat(40);
+        let lint = harper_core::linting::Lint {
+            span: harper_core::Span::new(0, 40),
+            suggestions: vec![harper_core::linting::Suggestion::Remove],
+            ..Default::default()
+        };
+        let (_, label) = crate::llm_only::popup_actions(&lint, &source)
+            .fix_this_only
+            .unwrap();
+
+        let width = actions_row_width(&label);
+
+        assert!(
+            width <= PREVIEW_WIDTH,
+            "the row of {label:?} is {width} wide"
+        );
+    }
+
     #[test]
     fn preview_near_the_screen_bottom_opens_above_the_word() {
         let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1512.0, 982.0));

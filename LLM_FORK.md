@@ -130,12 +130,16 @@ underlines in the other apps. Only the model finds errors:
   shows the fixes that are ready and "Checking N more sentences...", and it adds the new fixes
   when they arrive.
 - Below the preview: "Fix this only" writes only the fix of the clicked underline, and "Add to
-  dictionary" adds the clicked word to your dictionary (only for a fix that replaces one word).
-  A fix that only changes a word of your dictionary is not shown.
+  dictionary" adds the clicked word to your dictionary. "Add to dictionary" shows only for a fix
+  that replaces one word with one other word that does not contain it. A fix that changes or
+  removes a word of your dictionary is not shown. A fix that keeps the word, for example
+  "need book" to "need a book" with "book" in your dictionary, is shown.
 - Escape, a click outside and a change of the text close the popup and write nothing.
 
-When the AI check is off, or when the last request to the model server failed, Harper uses its
-rules as before, also with the setting on. Harper writes each change of the mode to its log
+When the AI check is off, or when the last request could not connect to the model server or
+timed out, Harper uses its rules as before, also with the setting on. A bad answer of the model
+does not change the mode. Harper sends the sentences again after 10 seconds, also without a
+change of the text, and uses only the model again after the first answer. Harper writes each change of the mode to its log
 ("Lint mode: ..."). Harper's editor window does not use the experiment. With the setting off,
 Harper works as before.
 

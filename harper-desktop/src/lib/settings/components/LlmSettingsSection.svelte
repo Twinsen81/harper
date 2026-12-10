@@ -141,7 +141,10 @@ async function testConnection() {
   <div class="rows">
     <SettingRow top>
       <strong>Check with a local language model</strong>
-      <p>Results show after you stop typing, in addition to Harper's own results.</p>
+      <p>
+        Results show after you stop typing. They show in addition to Harper's own results, or
+        instead of them with the experiment below.
+      </p>
       <Checkbox
         slot="control"
         appearance="settings"

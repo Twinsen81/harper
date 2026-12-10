@@ -99,15 +99,7 @@ pub fn choose_fixes(text: &str, visible: &[VisibleLint], llm: &LlmState) -> Choi
                 })
                 .collect();
 
-            let missing = with_error.iter().filter(|sentence| !sentence.checked).fold(
-                Vec::new(),
-                |mut missing: Vec<String>, sentence| {
-                    if !missing.contains(&sentence.text) {
-                        missing.push(sentence.text.clone());
-                    }
-                    missing
-                },
-            );
+            let missing = unchecked_texts(with_error.iter().copied());
             if !missing.is_empty() {
                 return Choice::Wait(missing);
             }
@@ -129,6 +121,19 @@ pub fn choose_fixes(text: &str, visible: &[VisibleLint], llm: &LlmState) -> Choi
     };
 
     Choice::Ready(resolve_overlaps(text, candidates))
+}
+
+/// The texts of the `sentences` that the LLM has not checked yet, each text once, in order.
+fn unchecked_texts<'a>(sentences: impl IntoIterator<Item = &'a LlmSentence>) -> Vec<String> {
+    sentences
+        .into_iter()
+        .filter(|sentence| !sentence.checked)
+        .fold(Vec::new(), |mut missing, sentence| {
+            if !missing.contains(&sentence.text) {
+                missing.push(sentence.text.clone());
+            }
+            missing
+        })
 }
 
 /// PROTOTYPE: the fixes of the popup in the LLM-only mode (see [`crate::llm_only`]).
@@ -163,15 +168,7 @@ pub fn llm_only_fixes(text: &str, visible: &[VisibleLint], llm: &LlmState) -> Ll
         LlmState::Unavailable => (visible.collect(), Vec::new()),
         LlmState::Available { sentences, lints } => (
             lints.iter().chain(visible).collect(),
-            sentences.iter().filter(|sentence| !sentence.checked).fold(
-                Vec::new(),
-                |mut missing, sentence| {
-                    if !missing.contains(&sentence.text) {
-                        missing.push(sentence.text.clone());
-                    }
-                    missing
-                },
-            ),
+            unchecked_texts(sentences),
         ),
     };
     let candidates = lints
