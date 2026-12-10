@@ -3,6 +3,10 @@
 //! The rules and the example are Margin's check prompt, version 3, JSON format
 //! (`packages/core/src/prompts/check.ts`, MIT, see `THIRD_PARTY_NOTICES.md`).
 //!
+//! Margin also tells the model not to fix capitalization. The prompt keeps that rule, but
+//! asks for "I" in place of a lowercase pronoun "i": with Harper's rules off, nothing else
+//! fixes it.
+//!
 //! One change: Margin tells the model not to fix spelling. With that rule, Gemma 4 often
 //! did not see the tense error in "Ystrday we go to the office", because it did not read
 //! "Ystrday" as "Yesterday". Now the model also fixes misspelled words. Its spelling fixes
@@ -15,7 +19,7 @@ use crate::LlmConfig;
 
 /// Change this on any change to the prompt bytes or to the request parameters.
 /// It is part of every cache key, so old results become invalid.
-pub const PROMPT_VERSION: u32 = 4;
+pub const PROMPT_VERSION: u32 = 5;
 
 fn dialect_name(dialect: Dialect) -> &'static str {
     match dialect {
@@ -42,13 +46,14 @@ Fix only clear errors:
 - missing, repeated or extra words
 - run-on sentences and comma splices
 - punctuation that changes or hides the meaning
+- a lowercase "i" as the pronoun (write "I", also in "i'm", "i've", "i'll", "i'd")
 Do not:
 - change a sentence that is already correct
 - change word choice, tone, style or dialect
 - touch placeholders like ⟦0⟧; keep each one exactly once, in order
 - add or remove negation, numbers, names or facts
 - change product names, proper nouns or technical terms
-- fix capitalization
+- fix other capitalization
 - add optional punctuation: commas after introductory words or phrases, commas around "however" or "on the other hand", hyphens, or dashes in place of hyphens
 - treat headings, list items, labels or short fragments as errors (don't add a final period or complete them)
 Return only the sentences you changed, each as the full corrected sentence, with a kind and a reason of at most 12 words. Also list each separate change in the sentence in "changes": "old" is the exact original words that the change replaces, "new" is the words that replace them, and "why" is the reason for this change only, at most 8 words. If nothing needs fixing, return an empty list.
