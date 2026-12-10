@@ -701,6 +701,8 @@ mod tests {
         config.llm.check.enabled = enabled;
         config.llm.check.endpoint = endpoint;
         config.llm.check.timeout_ms = 5_000;
+        // These tests count the requests of the first check only.
+        config.llm.check.second_pass = false;
         config.llm.idle_ms = 0;
         config
     }
@@ -867,6 +869,7 @@ mod tests {
         let mut settings = enabled_settings();
         settings.check.endpoint = endpoint;
         settings.check.timeout_ms = 5_000;
+        settings.check.second_pass = false;
         let worker = LlmWorker::new();
         let mut check = worker.start_fix_all();
 

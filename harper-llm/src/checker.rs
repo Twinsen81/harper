@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::LlmConfig;
-use crate::check::{Outcome, interpret, prepare};
+use crate::check::{Outcome, apply_fixes, combine, interpret, prepare};
 use crate::prompt::{ECHO_NOTE, PROMPT_VERSION, set_model_fields};
 
 /// The maximum number of echoed sentences that are sent again, per batch.
@@ -144,6 +144,11 @@ impl LlmChecker {
     /// Checks one batch (see [`batches`]), stores the outcomes in the cache and returns them
     /// in the order of `batch`. The sentences are not pending anymore after this call, also
     /// when it fails.
+    ///
+    /// With [`LlmConfig::second_pass`], the outcomes of the first check are stored at once,
+    /// so that their lints show without waiting. The second check then replaces the outcomes
+    /// that it changes. A sentence that the second check finds correct is stored as correct
+    /// in its corrected form, so that the next check after "Fix all" needs no request.
     pub async fn check_batch(
         &self,
         config: &LlmConfig,
@@ -155,7 +160,7 @@ impl LlmChecker {
             .map(|sentence| CacheKey::new(config, dialect, sentence))
             .collect();
 
-        let result = self.check_sentences(config, dialect, batch).await;
+        let result = self.first_pass(config, dialect, &batch).await;
 
         {
             let mut pending = self.pending.lock().unwrap();
@@ -165,29 +170,61 @@ impl LlmChecker {
         }
 
         let outcomes = result?;
-        {
-            let mut cache = self.cache.lock().unwrap();
-            for (key, outcome) in keys.into_iter().zip(&outcomes) {
-                cache.put(key, Arc::new(outcome.clone()));
-            }
+        self.store(keys.iter().cloned().zip(outcomes.iter().cloned()));
+        if !config.second_pass {
+            return Ok(outcomes);
         }
-        self.generation.fetch_add(1, Ordering::Release);
+
+        let (outcomes, confirmed) = self.second_pass(config, dialect, &batch, outcomes).await;
+        let confirmed = confirmed
+            .into_iter()
+            .map(|sentence| (CacheKey::new(config, dialect, &sentence), Outcome::Correct));
+        self.store(
+            keys.into_iter()
+                .zip(outcomes.iter().cloned())
+                .chain(confirmed),
+        );
 
         Ok(outcomes)
     }
 
-    /// Checks one batch without the cache and returns one outcome per sentence.
-    ///
-    /// Margin's echo retry: a sentence that the model flagged but returned unchanged is sent
-    /// again, alone, with [`ECHO_NOTE`] (at most [`MAX_ECHO_RETRIES`] per batch). A second echo
-    /// counts as correct. The returned outcomes never contain [`Outcome::Echo`].
+    fn store(&self, outcomes: impl Iterator<Item = (CacheKey, Outcome)>) {
+        {
+            let mut cache = self.cache.lock().unwrap();
+            for (key, outcome) in outcomes {
+                cache.put(key, Arc::new(outcome));
+            }
+        }
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    /// Checks one batch without the cache and returns one outcome per sentence, with the
+    /// second check when [`LlmConfig::second_pass`] is on.
     pub async fn check_sentences(
         &self,
         config: &LlmConfig,
         dialect: Dialect,
         batch: Vec<String>,
     ) -> Result<Vec<Outcome>> {
-        let prepared = prepare(config, dialect, batch, None);
+        let outcomes = self.first_pass(config, dialect, &batch).await?;
+        if !config.second_pass {
+            return Ok(outcomes);
+        }
+        Ok(self.second_pass(config, dialect, &batch, outcomes).await.0)
+    }
+
+    /// The first check of a batch.
+    ///
+    /// Margin's echo retry: a sentence that the model flagged but returned unchanged is sent
+    /// again, alone, with [`ECHO_NOTE`] (at most [`MAX_ECHO_RETRIES`] per batch). A second echo
+    /// counts as correct. The returned outcomes never contain [`Outcome::Echo`].
+    async fn first_pass(
+        &self,
+        config: &LlmConfig,
+        dialect: Dialect,
+        batch: &[String],
+    ) -> Result<Vec<Outcome>> {
+        let prepared = prepare(config, dialect, batch.to_vec(), None);
         let body = self.complete(config, &prepared.body).await?;
         let mut outcomes = interpret(&prepared, config, &body)?;
 
@@ -205,6 +242,53 @@ impl LlmChecker {
         }
 
         Ok(outcomes)
+    }
+
+    /// The second check: the fixed sentences of `batch` are sent once more, as corrected, in
+    /// one request. Returns the outcomes with the fixes of both checks, and the corrected
+    /// sentences that the second check found correct. When the request fails, the outcomes
+    /// of the first check stay.
+    async fn second_pass(
+        &self,
+        config: &LlmConfig,
+        dialect: Dialect,
+        batch: &[String],
+        mut outcomes: Vec<Outcome>,
+    ) -> (Vec<Outcome>, Vec<String>) {
+        let fixed: Vec<(usize, String)> = outcomes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, outcome)| match outcome {
+                Outcome::Fixed(fixes) => Some((i, apply_fixes(&batch[i], fixes))),
+                _ => None,
+            })
+            .collect();
+        if fixed.is_empty() {
+            return (outcomes, Vec::new());
+        }
+
+        let corrected: Vec<String> = fixed.iter().map(|(_, text)| text.clone()).collect();
+        let prepared = prepare(config, dialect, corrected, None);
+        let second = match self.complete(config, &prepared.body).await {
+            Ok(body) => interpret(&prepared, config, &body).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        let mut confirmed = Vec::new();
+        for ((index, corrected), outcome) in fixed.into_iter().zip(second) {
+            match (&outcomes[index], outcome) {
+                (Outcome::Fixed(first), Outcome::Fixed(more)) => {
+                    if let Some(joined) =
+                        combine(&batch[index], first, &more, config.max_edit_ratio)
+                    {
+                        outcomes[index] = joined;
+                    }
+                }
+                (_, Outcome::Correct | Outcome::Echo) => confirmed.push(corrected),
+                _ => {}
+            }
+        }
+        (outcomes, confirmed)
     }
 
     async fn retry_echo(
@@ -623,9 +707,13 @@ mod tests {
 
     #[tokio::test]
     async fn check_batch_fills_the_cache_and_lookup_returns_lints() {
-        let (endpoint, _) = mock_server(vec![completion(json!([
-            { "id": 1, "text": "I went to work and yesterday I went home.", "kind": "grammar", "why": "Past tense." }
-        ]))])
+        let (endpoint, requests) = mock_server(vec![
+            completion(json!([
+                { "id": 1, "text": "I went to work and yesterday I went home.", "kind": "grammar", "why": "Past tense." }
+            ])),
+            // The second check of the corrected sentence finds nothing more.
+            completion(json!([])),
+        ])
         .await;
         let config = LlmConfig {
             enabled: true,
@@ -658,12 +746,111 @@ mod tests {
 
         let after = checker.lookup(&config, Dialect::American, &document);
         let chars: Vec<char> = source.chars().collect();
-        assert_eq!(checker.generation(), 1);
+        // One store after each check.
+        assert_eq!(checker.generation(), 2);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert!(requests.lock().unwrap()[1].contains("I went to work and yesterday I went home."));
         assert!(after.missing.is_empty());
         assert_eq!(after.lints.len(), 1);
         assert_eq!(after.lints[0].span.get_content_string(&chars), "go");
         assert_eq!(after.lints[0].message, "[LLM] Past tense.");
         assert!(checker.pending.lock().unwrap().is_empty());
+
+        // The corrected text is known as correct: the check after "Fix all" sends nothing.
+        let fixed = Document::new_plain_english_curated(
+            "I went to work and yesterday I went home. Another sentence is here.",
+        );
+        let lookup = checker.lookup(&config, Dialect::American, &fixed);
+        assert!(lookup.missing.is_empty());
+        assert!(lookup.lints.is_empty());
+    }
+
+    #[tokio::test]
+    async fn second_check_adds_the_errors_that_the_first_check_missed() {
+        // The case from the suggestion log: the first answer moved the phrase, but did not
+        // fix the misspelled word.
+        let sentence = "Then create a PR with the fix, run a few times the tests job on the PR to ensure no flackiness.";
+        let (endpoint, requests) = mock_server(vec![
+            completion(json!([{
+                "id": 1, "text": "Then create a PR with the fix, run the tests job a few times on the PR to ensure no flackiness.",
+                "kind": "clarity", "why": "Word order.",
+                "changes": [{ "old": "run a few times the tests job", "new": "run the tests job a few times", "kind": "clarity", "why": "Word order." }],
+            }])),
+            completion(json!([{
+                "id": 1, "text": "Then create a PR with the fix, run the tests job a few times on the PR to ensure no flakiness.",
+                "kind": "word", "why": "Spelling.",
+                "changes": [{ "old": "flackiness", "new": "flakiness", "kind": "word", "why": "Spelling." }],
+            }])),
+        ])
+        .await;
+        let config = LlmConfig {
+            enabled: true,
+            endpoint,
+            ..LlmConfig::default()
+        };
+
+        let outcomes = LlmChecker::default()
+            .check_sentences(&config, Dialect::American, vec![sentence.to_owned()])
+            .await
+            .unwrap();
+
+        let Outcome::Fixed(fixes) = &outcomes[0] else {
+            panic!("{outcomes:?}");
+        };
+        assert_eq!(
+            crate::check::apply_fixes(sentence, fixes),
+            "Then create a PR with the fix, run the tests job a few times on the PR to ensure no flakiness."
+        );
+        let reasons: Vec<&str> = fixes.iter().map(|fix| fix.why.as_str()).collect();
+        assert_eq!(reasons, ["Word order.", "Word order.", "Spelling."]);
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn without_the_second_check_one_request_is_sent() {
+        let (endpoint, requests) = mock_server(vec![completion(json!([
+            { "id": 1, "text": "She goes home.", "kind": "grammar", "why": "Agreement." }
+        ]))])
+        .await;
+        let config = LlmConfig {
+            enabled: true,
+            endpoint,
+            second_pass: false,
+            ..LlmConfig::default()
+        };
+
+        let outcomes = LlmChecker::default()
+            .check_sentences(&config, Dialect::American, vec!["She go home.".to_owned()])
+            .await
+            .unwrap();
+
+        assert!(matches!(outcomes[0], Outcome::Fixed(_)));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_second_check_keeps_the_first_fixes() {
+        // The mock server answers only the first request.
+        let (endpoint, _) = mock_server(vec![completion(json!([
+            { "id": 1, "text": "She goes home.", "kind": "grammar", "why": "Agreement." }
+        ]))])
+        .await;
+        let config = LlmConfig {
+            enabled: true,
+            endpoint,
+            timeout_ms: 2_000,
+            ..LlmConfig::default()
+        };
+
+        let outcomes = LlmChecker::default()
+            .check_sentences(&config, Dialect::American, vec!["She go home.".to_owned()])
+            .await
+            .unwrap();
+
+        let Outcome::Fixed(fixes) = &outcomes[0] else {
+            panic!("{outcomes:?}");
+        };
+        assert_eq!(fixes[0].replacement, "goes");
     }
 
     #[tokio::test]
