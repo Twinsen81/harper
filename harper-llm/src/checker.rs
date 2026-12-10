@@ -389,7 +389,9 @@ pub fn outcome_to_lints(sentence: &Sentence, outcome: &Outcome) -> Vec<Lint> {
     fixes
         .iter()
         .map(|fix| {
-            let message = if fix.why.is_empty() {
+            let message = if fix.why.is_empty() && fix.replacement.is_empty() {
+                "The AI check suggests removing this text.".to_owned()
+            } else if fix.why.is_empty() {
                 format!("The AI check suggests \"{}\".", fix.replacement)
             } else {
                 fix.why.clone()

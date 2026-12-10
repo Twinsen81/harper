@@ -27,7 +27,7 @@ const MAX_LCS_CELLS: usize = 250_000;
 
 /// Splits text into word, whitespace and punctuation tokens.
 /// An apostrophe between two letters is part of the word ("don't", "you’re").
-fn tokenize(text: &str) -> Vec<String> {
+pub(crate) fn tokenize(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let is_inner_apostrophe = |i: usize| {

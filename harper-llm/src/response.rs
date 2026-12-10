@@ -17,6 +17,25 @@ pub struct Fix {
     pub kind: String,
     #[serde(default)]
     pub why: String,
+    /// The single changes in the sentence, each with its own reason (prompt version 4).
+    /// Older answers and some models do not have them.
+    #[serde(default)]
+    pub changes: Vec<Change>,
+}
+
+/// One change inside a corrected sentence, as the model describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Change {
+    /// The words of the original sentence that the change replaces (still masked).
+    #[serde(default)]
+    pub old: String,
+    /// The words that replace them (still masked).
+    #[serde(default)]
+    pub new: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub why: String,
 }
 
 /// Reads a `usize` that is written as a JSON number or as a string with a number.
@@ -141,6 +160,25 @@ mod tests {
                 text: "We were late.".to_owned(),
                 kind: "grammar".to_owned(),
                 why: "Agreement.".to_owned(),
+                changes: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn parses_the_changes_of_a_fix() {
+        let fixes = parse_fixes(&completion(
+            r#"{"fixes":[{"id":1,"text":"We were late.","kind":"grammar","why":"Agreement.","changes":[{"old":"was","new":"were","kind":"grammar","why":"Plural subject."}]}]}"#,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            fixes[0].changes,
+            vec![Change {
+                old: "was".to_owned(),
+                new: "were".to_owned(),
+                kind: "grammar".to_owned(),
+                why: "Plural subject.".to_owned(),
             }]
         );
     }
