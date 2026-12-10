@@ -8,11 +8,11 @@ use harper_core::Dialect;
 use serde_json::Value;
 
 use crate::LlmConfig;
-use crate::diff::{anchor_insertion, to_hunks};
+use crate::diff::{anchor_insertion, to_hunks, tokenize};
 use crate::guards::{Rejection, guard_fix, says_no_error};
 use crate::mask::{Masked, mask, unmask};
 use crate::prompt::request_body;
-use crate::response::{Fix, parse_fixes};
+use crate::response::{Change, Fix, parse_fixes};
 
 /// One suggested change inside a sentence. Offsets are `char`s, relative to the sentence.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +22,8 @@ pub struct SentenceFix {
     pub replacement: String,
     /// "grammar", "word", "punctuation" or "clarity".
     pub kind: String,
-    /// The model's short reason.
+    /// The model's short reason for this change. Empty when the model gave no reason that
+    /// surely belongs to this change.
     pub why: String,
 }
 
@@ -122,16 +123,52 @@ pub fn evaluate(original: &str, masked: &Masked, fix: &Fix, max_edit_ratio: f64)
         return Outcome::Rejected(rejection);
     }
 
+    let original_chars: Vec<char> = original.chars().collect();
+    // The text that each hunk replaces before `anchor_insertion` adds a word to it: the
+    // model's change does not always contain that word.
+    let hunks: Vec<_> = hunks
+        .into_iter()
+        .map(|hunk| {
+            let old: String = original_chars[hunk.start..hunk.end].iter().collect();
+            let raw = (old, hunk.replacement.clone());
+            (raw, anchor_insertion(original, hunk))
+        })
+        .filter(|(_, hunk)| hunk.start < hunk.end)
+        .collect();
+    let changes: Vec<Change> = fix
+        .changes
+        .iter()
+        .map(|change| Change {
+            old: unmask_part(&change.old, &masked.originals),
+            new: unmask_part(&change.new, &masked.originals),
+            ..change.clone()
+        })
+        .collect();
+    let only_one = hunks.len() == 1;
+
     let fixes: Vec<SentenceFix> = hunks
         .into_iter()
-        .map(|hunk| anchor_insertion(original, hunk))
-        .filter(|hunk| hunk.start < hunk.end)
-        .map(|hunk| SentenceFix {
-            start: hunk.start,
-            end: hunk.end,
-            replacement: hunk.replacement,
-            kind: fix.kind.clone(),
-            why: fix.why.trim().to_owned(),
+        .map(|((raw_old, raw_new), hunk)| {
+            let old: String = original_chars[hunk.start..hunk.end].iter().collect();
+            let change = change_of(&raw_old, &raw_new, &changes)
+                .or_else(|| change_of(&old, &hunk.replacement, &changes));
+            let (kind, why) = match change {
+                Some(change) => (
+                    non_empty_or(&change.kind, &fix.kind),
+                    non_empty_or(change.why.trim(), fix.why.trim()),
+                ),
+                // The reason of the sentence surely belongs to its only change. With more
+                // changes, it can be the reason of another change.
+                None if only_one => (fix.kind.clone(), fix.why.trim().to_owned()),
+                None => (fix.kind.clone(), String::new()),
+            };
+            SentenceFix {
+                start: hunk.start,
+                end: hunk.end,
+                replacement: hunk.replacement,
+                kind,
+                why,
+            }
         })
         .collect();
 
@@ -140,6 +177,61 @@ pub fn evaluate(original: &str, masked: &Masked, fix: &Fix, max_edit_ratio: f64)
     } else {
         Outcome::Fixed(fixes)
     }
+}
+
+fn non_empty_or(value: &str, fallback: &str) -> String {
+    if value.is_empty() { fallback } else { value }.to_owned()
+}
+
+/// Replaces the placeholders in a part of a masked sentence. Unlike [`unmask`], the part
+/// does not need to have all placeholders.
+fn unmask_part(text: &str, originals: &[String]) -> String {
+    originals
+        .iter()
+        .enumerate()
+        .fold(text.to_owned(), |text, (i, original)| {
+            text.replace(&format!("⟦{i}⟧"), original)
+        })
+}
+
+/// The change of the model that a diff hunk belongs to: the hunk replaces `old` with `new`.
+///
+/// A change matches when its old words contain the old words of the hunk, and its new words
+/// contain the new words of the hunk (whole tokens, case ignored). One change can cover
+/// several hunks, for example a moved phrase. An exact match wins, then the shortest change.
+pub fn change_of<'a>(old: &str, new: &str, changes: &'a [Change]) -> Option<&'a Change> {
+    let words = |text: &str| -> Vec<String> {
+        tokenize(text)
+            .into_iter()
+            .filter(|token| !token.trim().is_empty())
+            .map(|token| token.to_lowercase())
+            .collect()
+    };
+    let contains = |outer: &[String], inner: &[String]| {
+        inner.is_empty() || outer.windows(inner.len()).any(|window| window == inner)
+    };
+    let (old, new) = (words(old), words(new));
+    if old.is_empty() && new.is_empty() {
+        return None;
+    }
+
+    let candidates: Vec<(&Change, Vec<String>, Vec<String>)> = changes
+        .iter()
+        .map(|change| (change, words(&change.old), words(&change.new)))
+        .filter(|(_, change_old, change_new)| {
+            contains(change_old, &old) && contains(change_new, &new)
+        })
+        .collect();
+
+    candidates
+        .iter()
+        .find(|(_, change_old, change_new)| *change_old == old && *change_new == new)
+        .or_else(|| {
+            candidates
+                .iter()
+                .min_by_key(|(_, change_old, change_new)| change_old.len() + change_new.len())
+        })
+        .map(|(change, _, _)| *change)
 }
 
 #[cfg(test)]
@@ -169,6 +261,114 @@ mod tests {
             ),
             _ => sentence.to_owned(),
         }
+    }
+
+    /// The reasons of the fixes of `sentence` for one model fix.
+    fn reasons(sentence: &str, fix: Value) -> Vec<(String, String, String)> {
+        let fix: Fix = serde_json::from_value(fix).unwrap();
+        let Outcome::Fixed(fixes) = evaluate(sentence, &mask(sentence), &fix, 1.0) else {
+            panic!("not fixed");
+        };
+        let chars: Vec<char> = sentence.chars().collect();
+        fixes
+            .into_iter()
+            .map(|f| (chars[f.start..f.end].iter().collect(), f.kind, f.why))
+            .collect()
+    }
+
+    #[test]
+    fn each_fix_gets_the_reason_of_its_own_change() {
+        // The case from the suggestion log: the reason of the spelling fix was shown on the
+        // two fixes of the moved phrase too.
+        let sentence = "run a few times the tests job on the pr to ensure no flackiness.";
+        let fix = json!({
+            "id": 1,
+            "text": "run the tests job a few times on the pr to ensure no flakiness.",
+            "kind": "word",
+            "why": "Corrected 'flackiness' to 'flakiness'.",
+            "changes": [
+                { "old": "run a few times the tests job", "new": "run the tests job a few times", "kind": "clarity", "why": "Better word order." },
+                { "old": "flackiness", "new": "flakiness", "kind": "word", "why": "Spelling." },
+            ],
+        });
+
+        let reasons = reasons(sentence, fix);
+
+        assert_eq!(reasons.len(), 3);
+        assert_eq!(reasons[0].1, "clarity");
+        assert_eq!(reasons[0].2, "Better word order.");
+        assert_eq!(reasons[1].1, "clarity");
+        assert_eq!(reasons[1].2, "Better word order.");
+        assert_eq!(
+            reasons[2],
+            (
+                "flackiness".to_owned(),
+                "word".to_owned(),
+                "Spelling.".to_owned()
+            )
+        );
+    }
+
+    #[test]
+    fn without_changes_only_a_single_fix_gets_the_reason_of_the_sentence() {
+        let single = reasons(
+            "She go home.",
+            json!({ "id": 1, "text": "She goes home.", "kind": "grammar", "why": "Agreement." }),
+        );
+        assert_eq!(single[0].2, "Agreement.");
+
+        let two = reasons(
+            "She go home and teh cat sleeps.",
+            json!({ "id": 1, "text": "She goes home and the cat sleeps.", "kind": "grammar", "why": "Agreement." }),
+        );
+        assert_eq!(two.len(), 2);
+        assert!(
+            two.iter()
+                .all(|(_, kind, why)| kind == "grammar" && why.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_change_matches_whole_words_only() {
+        let change = |old: &str, new: &str| Change {
+            old: old.to_owned(),
+            new: new.to_owned(),
+            kind: String::new(),
+            why: format!("{old} -> {new}"),
+        };
+        let changes = [
+            change("flackiness", "flakiness"),
+            change("need book", "need a book"),
+        ];
+
+        // "a" is inside "flackiness", but not a word of it.
+        assert_eq!(change_of("book", "a book", &changes), Some(&changes[1]));
+        assert_eq!(change_of("a", "", &changes), None);
+        assert_eq!(
+            change_of("Flackiness", "flakiness", &changes),
+            Some(&changes[0])
+        );
+        // An exact match wins over a longer change that also contains the hunk.
+        let changes = [
+            change("we was ready", "we were ready"),
+            change("was", "were"),
+        ];
+        assert_eq!(change_of("was", "were", &changes), Some(&changes[1]));
+    }
+
+    #[test]
+    fn placeholders_in_a_change_are_replaced() {
+        let reasons = reasons(
+            "Run `pnpm test` befor you push.",
+            json!({
+                "id": 1,
+                "text": "Run ⟦0⟧ before you push.",
+                "kind": "word",
+                "why": "Spelling.",
+                "changes": [{ "old": "⟦0⟧ befor", "new": "⟦0⟧ before", "kind": "word", "why": "Spelling of before." }],
+            }),
+        );
+        assert_eq!(reasons[0].2, "Spelling of before.");
     }
 
     #[test]

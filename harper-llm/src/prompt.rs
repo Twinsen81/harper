@@ -15,7 +15,7 @@ use crate::LlmConfig;
 
 /// Change this on any change to the prompt bytes or to the request parameters.
 /// It is part of every cache key, so old results become invalid.
-pub const PROMPT_VERSION: u32 = 3;
+pub const PROMPT_VERSION: u32 = 4;
 
 fn dialect_name(dialect: Dialect) -> &'static str {
     match dialect {
@@ -51,16 +51,16 @@ Do not:
 - fix capitalization
 - add optional punctuation: commas after introductory words or phrases, commas around "however" or "on the other hand", hyphens, or dashes in place of hyphens
 - treat headings, list items, labels or short fragments as errors (don't add a final period or complete them)
-Return only the sentences you changed, each as the full corrected sentence, with a kind and a reason of at most 12 words. If nothing needs fixing, return an empty list.
+Return only the sentences you changed, each as the full corrected sentence, with a kind and a reason of at most 12 words. Also list each separate change in the sentence in "changes": "old" is the exact original words that the change replaces, "new" is the words that replace them, and "why" is the reason for this change only, at most 8 words. If nothing needs fixing, return an empty list.
 
-Answer with JSON only: {{"fixes":[{{"id":N,"text":"…","kind":"grammar|word|punctuation|clarity","why":"…"}}]}}
+Answer with JSON only: {{"fixes":[{{"id":N,"text":"…","kind":"grammar|word|punctuation|clarity","why":"…","changes":[{{"old":"…","new":"…","kind":"grammar|word|punctuation|clarity","why":"…"}}]}}]}}
 
 Example input:
 <s id="1">The dogs barks at night.</s>
 <s id="2">Open ⟦0⟧ to start.</s>
 <s id="3">We was ready, the bus was late.</s>
 Example output:
-{{"fixes":[{{"id":1,"text":"The dogs bark at night.","kind":"grammar","why":"Plural subject takes a plural verb."}},{{"id":3,"text":"We were ready, but the bus was late.","kind":"grammar","why":"Subject–verb agreement and a comma splice."}}]}}"#
+{{"fixes":[{{"id":1,"text":"The dogs bark at night.","kind":"grammar","why":"Plural subject takes a plural verb.","changes":[{{"old":"barks","new":"bark","kind":"grammar","why":"Plural subject takes a plural verb."}}]}},{{"id":3,"text":"We were ready, but the bus was late.","kind":"grammar","why":"Subject–verb agreement and a comma splice.","changes":[{{"old":"was ready","new":"were ready","kind":"grammar","why":"Plural subject takes \"were\"."}},{{"old":"ready, the","new":"ready, but the","kind":"punctuation","why":"Joins two clauses without a comma splice."}}]}}]}}"#
     )
 }
 
@@ -92,8 +92,22 @@ fn answer_schema() -> Value {
                         "text": { "type": "string" },
                         "kind": { "type": "string", "enum": ["grammar", "word", "punctuation", "clarity"] },
                         "why": { "type": "string" },
+                        "changes": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old": { "type": "string" },
+                                    "new": { "type": "string" },
+                                    "kind": { "type": "string", "enum": ["grammar", "word", "punctuation", "clarity"] },
+                                    "why": { "type": "string" },
+                                },
+                                "required": ["old", "new", "kind", "why"],
+                                "additionalProperties": false,
+                            },
+                        },
                     },
-                    "required": ["id", "text", "kind", "why"],
+                    "required": ["id", "text", "kind", "why", "changes"],
                     "additionalProperties": false,
                 },
             },
@@ -121,9 +135,10 @@ pub fn request_body(
         None => sentences,
     };
 
-    // Enough for every sentence to come back changed, with a reason and JSON overhead.
-    // Margin's smaller budget (characters / 4 * 1.4 + 150) cut off answers for 8 sentences.
-    let max_tokens = 512.max(user.chars().count() / 3 + 64 * masked_sentences.len() + 150);
+    // Enough for every sentence to come back changed, with its reasons, its list of changes
+    // and JSON overhead. Margin's smaller budget (characters / 4 * 1.4 + 150) cut off answers
+    // for 8 sentences.
+    let max_tokens = 512.max(user.chars().count() / 2 + 128 * masked_sentences.len() + 150);
 
     let mut body = json!({
         "temperature": 0,
