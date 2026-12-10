@@ -104,14 +104,22 @@ pub enum UserAction {
     },
 }
 
-/// The end of one "Fix all" click.
+/// A step of one "Fix all" click: the preview, or the end of the click.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FixAllResult {
+    /// The popup shows the preview of these edits. The click ends later.
+    PreviewShown(Vec<LineEdit>),
+    /// The user applied the preview.
     Written(Vec<LineEdit>),
-    WriteFailed { edits: Vec<LineEdit>, error: String },
+    WriteFailed {
+        edits: Vec<LineEdit>,
+        error: String,
+    },
     NothingToFix,
     TextChanged,
     Cancelled,
+    /// The user closed the preview of these edits.
+    PreviewCancelled(Vec<LineEdit>),
     Busy,
 }
 
@@ -288,6 +296,9 @@ impl Tracker {
         };
 
         match result {
+            FixAllResult::PreviewShown(edits) => {
+                vec![summary(FixAllOutcome::PreviewShown, &parts(edits), None)]
+            }
             FixAllResult::Written(edits) => {
                 let parts = parts(edits);
                 let mut events = vec![summary(FixAllOutcome::Written, &parts, None)];
@@ -305,6 +316,13 @@ impl Tracker {
             FixAllResult::NothingToFix => vec![summary(FixAllOutcome::NothingToFix, &[], None)],
             FixAllResult::TextChanged => vec![summary(FixAllOutcome::TextChanged, &[], None)],
             FixAllResult::Cancelled => vec![summary(FixAllOutcome::Cancelled, &[], None)],
+            FixAllResult::PreviewCancelled(edits) => {
+                vec![summary(
+                    FixAllOutcome::PreviewCancelled,
+                    &parts(edits),
+                    None,
+                )]
+            }
             FixAllResult::Busy => vec![summary(FixAllOutcome::Busy, &[], None)],
         }
     }
@@ -1470,6 +1488,57 @@ mod tests {
             };
             assert_eq!(*outcome, expected);
             assert_eq!(error.is_some(), expected == FixAllOutcome::WriteFailed);
+        }
+    }
+
+    #[test]
+    fn fix_all_preview_gives_the_edits_and_keeps_the_suggestions() {
+        let teh_edit = FixEdit {
+            span: teh().1.span,
+            text: "the".to_owned(),
+        };
+        let edits = vec![LineEdit {
+            combined: teh_edit.clone(),
+            parts: vec![teh_edit],
+        }];
+        let results = [
+            (
+                FixAllResult::PreviewShown(edits.clone()),
+                FixAllOutcome::PreviewShown,
+            ),
+            (
+                FixAllResult::PreviewCancelled(edits),
+                FixAllOutcome::PreviewCancelled,
+            ),
+        ];
+
+        for (result, expected) in results {
+            let mut session = Session::new();
+            session.poll(1, TEXT, &[teh()]);
+
+            let events = session.action(UserAction::FixAll {
+                source_text: TEXT.to_owned(),
+                result,
+            });
+
+            assert_eq!(names(&events), ["fix_all"]);
+            let Event::FixAll { outcome, edits, .. } = &events[0] else {
+                unreachable!()
+            };
+            assert_eq!(*outcome, expected);
+            assert_eq!(
+                edits,
+                &[FixAllEdit {
+                    span: CharSpan { start: 6, end: 9 },
+                    old_text: "teh".to_owned(),
+                    new_text: "the".to_owned(),
+                }]
+            );
+
+            // Nothing was written: a later manual fix is still found.
+            let fixed = "I saw the cat. We go home now.";
+            session.poll(1, fixed, &[]);
+            assert_eq!(names(&session.settle(1, fixed)), ["applied_manually"]);
         }
     }
 

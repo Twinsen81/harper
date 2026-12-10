@@ -68,6 +68,20 @@ class SummaryTest(unittest.TestCase):
         )
         self.assertIn("Fix all: 2 clicks (nothing_to_fix 1, written 1)", out)
 
+    def test_fix_all_previews_are_not_counted_as_clicks(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        lines = [
+            '{"time": "2026-12-10T10:00:00.000+01:00", "event": "fix_all", "app": "a", "outcome": "%s", "edits": []}'
+            % outcome
+            for outcome in ["preview_shown", "written", "preview_shown", "preview_cancelled"]
+        ]
+        (folder / "2026-12-10.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        out = run("--dir", str(folder)).stdout
+
+        self.assertIn("Fix all: 2 clicks (preview_cancelled 1, written 1), 2 previews", out)
+
     def test_since_limits_the_time_range(self):
         everything = run("--dir", str(SAMPLE)).stdout
         self.assertIn("31 events in", everything)

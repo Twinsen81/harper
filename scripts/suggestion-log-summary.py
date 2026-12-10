@@ -185,9 +185,14 @@ def print_ai_checks(events):
 
 def print_fix_all(events):
     outcomes = Counter(event.get("outcome", "unknown") for event in events if event["event"] == "fix_all")
+    # A click with edits first logs "preview_shown", then its end: count each click once.
+    previews = outcomes.pop("preview_shown", 0)
     total = sum(outcomes.values())
     details = ", ".join(f"{name} {count}" for name, count in sorted(outcomes.items()))
-    print(f"Fix all: {total} clicks" + (f" ({details})" if details else ""))
+    line = f"Fix all: {total} clicks" + (f" ({details})" if details else "")
+    if previews:
+        line += f", {previews} previews"
+    print(line)
 
 
 def main(argv=None):
