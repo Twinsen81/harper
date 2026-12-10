@@ -1,6 +1,9 @@
 //! Checks the sentences given as arguments with the LLM and prints the raw answer and the outcomes.
 //!
 //! `cargo run -p harper-llm --example check -- "Yesterday we go to the office."`
+//!
+//! `HARPER_LLM_USER_WORDS=flg,Notr` gives the words of a user dictionary (see
+//! [`LlmConfig::user_words`]).
 
 use harper_core::Dialect;
 use harper_llm::{LlmChecker, LlmConfig, interpret, prepare};
@@ -10,6 +13,14 @@ async fn main() -> anyhow::Result<()> {
     let sentences: Vec<String> = std::env::args().skip(1).collect();
     let config = LlmConfig {
         enabled: true,
+        user_words: std::sync::Arc::new(
+            std::env::var("HARPER_LLM_USER_WORDS")
+                .unwrap_or_default()
+                .split(',')
+                .map(|word| word.trim().to_lowercase())
+                .filter(|word| !word.is_empty())
+                .collect(),
+        ),
         ..LlmConfig::default()
     };
     let checker = LlmChecker::default();

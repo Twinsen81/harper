@@ -135,6 +135,11 @@ underlines in the other apps. Only the model finds errors:
   that replaces one word with one other word that does not contain it. A fix that changes or
   removes a word of your dictionary is not shown. A fix that keeps the word, for example
   "need book" to "need a book" with "book" in your dictionary, is shown.
+- The request to the model names the words of your dictionary that its sentences contain:
+  "These words are correct; keep them unchanged: flg, Notr." The model then does not change
+  them, but it can still fix the words around them ("an Xbox", "The Jiras is open"). This adds
+  only a few input tokens; in a test with 8 sentences the answer was not slower. After
+  "Add to dict", the sentences with the word are checked again.
 - Escape, a click outside and a change of the text close the popup and write nothing.
 
 When the AI check is off, or when the last request could not connect to the model server or

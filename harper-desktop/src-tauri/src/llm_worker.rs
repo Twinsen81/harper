@@ -413,9 +413,13 @@ impl EditorLlmCheck {
         }
 
         // Same document as the highlighter, so that the context hashes of ignored lints match.
-        let lints = worker.lints(&config.llm, config.dialect, text, &ignored, || {
-            Document::new_markdown_default(text, &config.create_dictionary())
-        });
+        let lints = worker.lints(
+            &config.llm_settings(),
+            config.dialect,
+            text,
+            &ignored,
+            || Document::new_markdown_default(text, &config.create_dictionary()),
+        );
 
         let source: Vec<char> = text.chars().collect();
         lints

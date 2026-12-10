@@ -11,7 +11,7 @@ use crate::LlmConfig;
 use crate::diff::{Hunk, anchor_insertion, apply_hunks, to_hunks, tokenize};
 use crate::guards::{Rejection, guard_fix, says_no_error};
 use crate::mask::{Masked, mask, unmask};
-use crate::prompt::request_body;
+use crate::prompt::{keep_words_note, request_body};
 use crate::response::{Change, Fix, parse_fixes};
 
 /// One suggested change inside a sentence. Offsets are `char`s, relative to the sentence.
@@ -51,7 +51,8 @@ pub struct Prepared {
 }
 
 /// Masks the sentences and builds the request body.
-/// `note` is added after the sentences (see [`crate::prompt::ECHO_NOTE`]).
+/// `note` is added after the sentences (see [`crate::prompt::ECHO_NOTE`]), after the list of
+/// the user dictionary words in the sentences (see [`crate::prompt::KEEP_WORDS_NOTE`]).
 pub fn prepare(
     config: &LlmConfig,
     dialect: Dialect,
@@ -60,7 +61,21 @@ pub fn prepare(
 ) -> Prepared {
     let masked: Vec<Masked> = sentences.iter().map(|sentence| mask(sentence)).collect();
     let masked_texts: Vec<String> = masked.iter().map(|m| m.text.clone()).collect();
-    let body = request_body(config, dialect, &masked_texts, note);
+    let user_words = sentences
+        .iter()
+        .flat_map(|sentence| config.user_words_in(sentence))
+        .fold(Vec::new(), |mut words, word| {
+            if !words.contains(&word) {
+                words.push(word);
+            }
+            words
+        });
+    let notes: Vec<String> = keep_words_note(&user_words)
+        .into_iter()
+        .chain(note.map(str::to_owned))
+        .collect();
+    let notes = (!notes.is_empty()).then(|| notes.join("\n\n"));
+    let body = request_body(config, dialect, &masked_texts, notes.as_deref());
 
     Prepared {
         sentences,
@@ -485,6 +500,38 @@ mod tests {
         let second = [fix(4, 13, "dos tres"), fix(14, 18, "cuatro")];
 
         assert_eq!(combine(original, &first, &second, 0.35), None);
+    }
+
+    #[test]
+    fn prepare_names_the_user_dictionary_words_of_the_batch() {
+        let config = LlmConfig {
+            user_words: std::sync::Arc::new(["flg".to_owned(), "notr".to_owned()].into()),
+            ..LlmConfig::default()
+        };
+        let prepared = prepare(
+            &config,
+            Dialect::American,
+            vec!["Add the flg now.".to_owned(), "No words here.".to_owned()],
+            Some(crate::prompt::ECHO_NOTE),
+        );
+
+        let user = prepared.body["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(
+            user,
+            format!(
+                "<s id=\"1\">Add the flg now.</s>\n<s id=\"2\">No words here.</s>\n\nThese words are correct; keep them unchanged: flg.\n\n{}",
+                crate::prompt::ECHO_NOTE
+            )
+        );
+
+        let without = prepare(
+            &config,
+            Dialect::American,
+            vec!["No words.".to_owned()],
+            None,
+        );
+        let user = without.body["messages"][1]["content"].as_str().unwrap();
+        assert_eq!(user, "<s id=\"1\">No words.</s>");
     }
 
     #[test]

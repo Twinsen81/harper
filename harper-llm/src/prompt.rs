@@ -122,6 +122,18 @@ fn answer_schema() -> Value {
     })
 }
 
+/// Added to the user prompt, with the words of the user dictionary that the sentences contain.
+/// In tests with Gemma 4 12B, this kept all such words and found the same other errors as
+/// without it, and it was not slower: the model writes fewer changes. Masking the words like
+/// code (or marking them with tags) also kept them, but then the model could not fix "a" to
+/// "an" before such a word or the verb after it ("The Jiras is open").
+pub const KEEP_WORDS_NOTE: &str = "These words are correct; keep them unchanged:";
+
+/// The note with the user dictionary words `words`, or `None` when there are none.
+pub fn keep_words_note(words: &[String]) -> Option<String> {
+    (!words.is_empty()).then(|| format!("{KEEP_WORDS_NOTE} {}.", words.join(", ")))
+}
+
 /// Added to the user prompt when a sentence is sent again, alone, because the model
 /// flagged it but returned it unchanged. Margin's text.
 pub const ECHO_NOTE: &str = "Note: you flagged this sentence as wrong earlier but returned it unchanged. If it has an error, return the corrected sentence with the error actually fixed. If it is correct, return no fixes.";
@@ -216,6 +228,15 @@ mod tests {
         assert_eq!(body["model"], "google/gemma-4-26b-a4b");
         assert!(body.get("reasoning_effort").is_none());
         assert_eq!(body["response_format"]["type"], "json_schema");
+    }
+
+    #[test]
+    fn keep_words_note_lists_the_words() {
+        assert_eq!(
+            keep_words_note(&["flg".to_owned(), "Notr".to_owned()]).as_deref(),
+            Some("These words are correct; keep them unchanged: flg, Notr.")
+        );
+        assert_eq!(keep_words_note(&[]), None);
     }
 
     #[test]

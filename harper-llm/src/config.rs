@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 /// User settings for the LLM check.
@@ -42,6 +45,31 @@ pub struct LlmConfig {
     /// of this second check. The model often finds only some errors of a sentence in one
     /// answer (for example a word order error, but not the misspelled word next to it).
     pub second_pass: bool,
+    /// The words of the user dictionary, in lowercase. The request names the ones that its
+    /// sentences contain, so that the model keeps them unchanged (see
+    /// [`crate::prompt::KEEP_WORDS_NOTE`]). Not part of the settings: the integration sets it.
+    #[serde(skip)]
+    pub user_words: Arc<BTreeSet<String>>,
+}
+
+impl LlmConfig {
+    /// The words of `sentence` that are in [`Self::user_words`], as written in the sentence,
+    /// each once, in order.
+    pub fn user_words_in(&self, sentence: &str) -> Vec<String> {
+        if self.user_words.is_empty() {
+            return Vec::new();
+        }
+        crate::diff::tokenize(sentence)
+            .into_iter()
+            .filter(|token| token.chars().any(char::is_alphanumeric))
+            .filter(|token| self.user_words.contains(&token.to_lowercase()))
+            .fold(Vec::new(), |mut words, token| {
+                if !words.contains(&token) {
+                    words.push(token);
+                }
+                words
+            })
+    }
 }
 
 impl Default for LlmConfig {
@@ -59,6 +87,7 @@ impl Default for LlmConfig {
             max_edit_ratio: 0.35,
             structured_output: false,
             second_pass: true,
+            user_words: Arc::default(),
         }
     }
 }
@@ -78,6 +107,32 @@ mod tests {
         assert_eq!(config.batch_size, 8);
         assert_eq!(config.reasoning_effort, "none");
         assert!(config.second_pass);
+    }
+
+    #[test]
+    fn user_words_are_found_in_a_sentence_as_written() {
+        let config = LlmConfig {
+            user_words: std::sync::Arc::new(["flg".to_owned(), "notr".to_owned()].into()),
+            ..LlmConfig::default()
+        };
+
+        assert_eq!(
+            config.user_words_in("Add the flg to Notr, and the flg to the flag."),
+            ["flg", "Notr"]
+        );
+        assert!(config.user_words_in("Nothing here.").is_empty());
+        assert!(
+            LlmConfig::default()
+                .user_words_in("Add the flg.")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn user_words_are_not_read_from_json() {
+        let config: LlmConfig =
+            serde_json::from_str(r#"{ "enabled": true, "userWords": ["x"] }"#).unwrap();
+        assert!(config.user_words.is_empty());
     }
 
     #[test]

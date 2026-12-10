@@ -51,6 +51,8 @@ struct CacheKey {
     reasoning_effort: String,
     dialect: Dialect,
     sentence: String,
+    /// The user dictionary words of the sentence: the request names them.
+    user_words: Vec<String>,
 }
 
 impl CacheKey {
@@ -62,6 +64,7 @@ impl CacheKey {
             reasoning_effort: config.reasoning_effort.clone(),
             dialect,
             sentence: sentence.to_owned(),
+            user_words: config.user_words_in(sentence),
         }
     }
 }
