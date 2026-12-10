@@ -17,7 +17,7 @@ use crate::fix_all::{
     Choice, LlmOnlyEdits, LlmState, VisibleLint, choose_fixes, line_edits, llm_only_fixes,
 };
 use crate::highlighter::{LlmOnlyHooks, PendingFixAll, PendingLlmOnlyPreview};
-use crate::llm_only::{LintMode, lint_mode, mode_change_message};
+use crate::llm_only::{LintMode, drop_dictionary_word_changes, lint_mode, mode_change_message};
 use crate::llm_worker::{EditorLlmCheck, LlmWorker, drop_user_dictionary_words, merge_llm_lints};
 use crate::suggestion_log::{Observation, SuggestionLog, Tracker, UserAction};
 use crate::typing_hold::TypingHold;
@@ -717,8 +717,9 @@ pub fn run_highlighter(has_parent: bool) {
                 &ignored_lints.borrow(),
                 || Document::new_markdown_default(&text, &*dictionary.borrow()),
             )?;
-            let llm =
-                without_user_dictionary_words(llm, &text, &snapshot.borrow().mutable_dictionary);
+            let llm = filter_llm_lints(llm, |lints| {
+                drop_dictionary_word_changes(lints, &text, &snapshot.borrow().mutable_dictionary)
+            });
 
             let fixes = match &llm {
                 LlmState::Available { lints, .. } => {
@@ -901,7 +902,8 @@ fn add_llm_lints(
 
 /// PROTOTYPE: the lints of `text` in `mode`, and the LLM lints that a Harper lint hides. In the
 /// LLM-only mode, `rule_lints` (Harper's rules) does not run, so only the LLM lints of
-/// `llm_lints` are shown, without the lints on user dictionary words.
+/// `llm_lints` are shown, without the fixes that change a user dictionary word (see
+/// [`drop_dictionary_word_changes`]).
 fn lints_for_mode(
     mode: LintMode,
     rule_lints: impl FnOnce() -> BTreeMap<String, Vec<Lint>>,
@@ -909,12 +911,30 @@ fn lints_for_mode(
     text: &str,
     user_dictionary: &MutableDictionary,
 ) -> (BTreeMap<String, Vec<Lint>>, Vec<Lint>) {
-    let mut organized_lints = match mode {
-        LintMode::Rules => rule_lints(),
-        LintMode::LlmOnly => BTreeMap::new(),
-    };
-    let hidden = add_llm_lints(&mut organized_lints, llm_lints(), text, user_dictionary);
-    (organized_lints, hidden)
+    match mode {
+        LintMode::Rules => {
+            let mut organized_lints = rule_lints();
+            let hidden = add_llm_lints(&mut organized_lints, llm_lints(), text, user_dictionary);
+            (organized_lints, hidden)
+        }
+        LintMode::LlmOnly => {
+            let mut organized_lints = BTreeMap::new();
+            let llm_lints = drop_dictionary_word_changes(llm_lints(), text, user_dictionary);
+            let hidden = merge_llm_lints(&mut organized_lints, llm_lints);
+            (organized_lints, hidden)
+        }
+    }
+}
+
+/// PROTOTYPE: the LLM state with its lints passed through `filter`.
+fn filter_llm_lints(llm: LlmState, filter: impl FnOnce(Vec<Lint>) -> Vec<Lint>) -> LlmState {
+    match llm {
+        LlmState::Unavailable => LlmState::Unavailable,
+        LlmState::Available { sentences, lints } => LlmState::Available {
+            sentences,
+            lints: filter(lints),
+        },
+    }
 }
 
 /// PROTOTYPE: removes the LLM lints on user dictionary words for "Fix all", like
@@ -924,13 +944,9 @@ fn without_user_dictionary_words(
     text: &str,
     user_dictionary: &MutableDictionary,
 ) -> LlmState {
-    match llm {
-        LlmState::Unavailable => LlmState::Unavailable,
-        LlmState::Available { sentences, lints } => LlmState::Available {
-            sentences,
-            lints: drop_user_dictionary_words(lints, text, user_dictionary),
-        },
-    }
+    filter_llm_lints(llm, |lints| {
+        drop_user_dictionary_words(lints, text, user_dictionary)
+    })
 }
 
 /// Highlighter-local app policy snapshot, replaced on each config poll.
@@ -1299,6 +1315,30 @@ mod tests {
         );
 
         assert_eq!(linted_words(MODE_TEXT, &lints), ["at", "stand"]);
+    }
+
+    #[test]
+    fn llm_only_mode_keeps_insertions_next_to_user_dictionary_words() {
+        let text = "We need book now.";
+        let mut user_dictionary = MutableDictionary::new();
+        user_dictionary.append_word_str("book", DictWordMetadata::default());
+        let insertion = Lint {
+            span: harper_core::Span::new(8, 12),
+            suggestions: vec![harper_core::linting::Suggestion::ReplaceWith(
+                "a book".chars().collect(),
+            )],
+            ..Lint::default()
+        };
+
+        let (lints, _) = lints_for_mode(
+            LintMode::LlmOnly,
+            || panic!("Harper's rules must not run"),
+            || vec![insertion],
+            text,
+            &user_dictionary,
+        );
+
+        assert_eq!(linted_words(text, &lints), ["book"]);
     }
 
     #[test]

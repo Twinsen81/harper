@@ -12,6 +12,7 @@
 //! The functions here do not use the UI or the Accessibility API.
 
 use harper_core::linting::{Lint, Suggestion};
+use harper_core::spell::{Dictionary, MutableDictionary};
 use serde::Serialize;
 
 use crate::config::LlmSettings;
@@ -61,8 +62,10 @@ pub fn mode_change_message(
     })
 }
 
-/// The longest replacement that the "Fix this only" button shows in full.
-const MAX_LABEL_CHARS: usize = 20;
+/// The longest replacement that the "Fix this only" button shows in full. With this limit, the
+/// widest label and "Add to dictionary" fit in the width of the preview (a test in
+/// `fix_all_preview.rs` measures it).
+const MAX_LABEL_CHARS: usize = 10;
 
 /// The actions of the LLM-only popup for the clicked underline, below the preview.
 #[derive(Debug, Clone, PartialEq)]
@@ -90,10 +93,74 @@ pub fn popup_actions(lint: &Lint, source_text: &str) -> PopupActions {
                 fix_this_only_label(suggestion, &problem_text),
             )
         }),
-        dictionary_word: Some(problem_text.trim().to_owned())
-            .filter(|word| is_single_word(word))
-            .filter(|_| matches!(suggestion, Some(Suggestion::ReplaceWith(_)))),
+        dictionary_word: changed_word(lint, &problem_text),
     }
+}
+
+/// The word that the fix of `lint` replaces with one other word, or `None`. `problem_text` is
+/// the text at the span of the lint. A replacement that contains the word (for example "book"
+/// to "a book", an insertion next to the word) does not change the word.
+fn changed_word(lint: &Lint, problem_text: &str) -> Option<String> {
+    let word = problem_text.trim();
+    let Some(Suggestion::ReplaceWith(replacement)) = lint.suggestions.first() else {
+        return None;
+    };
+    let replacement: String = replacement.iter().collect();
+    let replacement = replacement.trim();
+
+    (is_single_word(word)
+        && is_single_word(replacement)
+        && replacement != word
+        && replaces_word(replacement, word))
+    .then(|| word.to_owned())
+}
+
+/// Whether `replacement` drops `word`: it does not contain the word (ignoring case).
+fn replaces_word(replacement: &str, word: &str) -> bool {
+    !replacement.to_lowercase().contains(&word.to_lowercase())
+}
+
+/// Whether `suggestion` keeps `word`, the text it applies to: it inserts text after the word or
+/// replaces the word with text that contains it.
+fn keeps_word(suggestion: &Suggestion, word: &str) -> bool {
+    match suggestion {
+        Suggestion::InsertAfter(_) => true,
+        Suggestion::ReplaceWith(replacement) => {
+            !replaces_word(&replacement.iter().collect::<String>(), word)
+        }
+        Suggestion::Remove => false,
+    }
+}
+
+/// Removes the LLM lints whose fix changes or removes a word of the user dictionary in `text`.
+/// Unlike [`crate::llm_worker::drop_user_dictionary_words`], a fix that keeps the word stays,
+/// for example the insertion "need book" to "need a book" with "book" in the dictionary.
+pub fn drop_dictionary_word_changes(
+    llm_lints: Vec<Lint>,
+    text: &str,
+    user_dictionary: &MutableDictionary,
+) -> Vec<Lint> {
+    if llm_lints.is_empty() {
+        return llm_lints;
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    llm_lints
+        .into_iter()
+        .filter(|lint| {
+            let Some(content) = lint.span.try_get_content(&chars) else {
+                return true;
+            };
+            let content: String = content.iter().collect();
+            let word = content.trim();
+            word.is_empty()
+                || !user_dictionary.contains_word_str(word)
+                || lint
+                    .suggestions
+                    .first()
+                    .is_some_and(|suggestion| keeps_word(suggestion, word))
+        })
+        .collect()
 }
 
 /// The label of the "Fix this only" button, with the new text of the fix.
@@ -144,7 +211,7 @@ pub fn checking_label(waiting_sentences: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use harper_core::Span;
+    use harper_core::{DictWordMetadata, Span};
 
     use super::*;
 
@@ -263,6 +330,72 @@ mod tests {
     }
 
     #[test]
+    fn a_word_goes_to_the_dictionary_only_when_one_other_word_replaces_it() {
+        let text = "need book now";
+
+        let actions = popup_actions(&lint(5, 9, replace("a book")), text);
+        assert_eq!(actions.dictionary_word, None);
+
+        let actions = popup_actions(&lint(5, 9, replace("books")), text);
+        assert_eq!(actions.dictionary_word, None);
+
+        let actions = popup_actions(&lint(5, 9, replace("Book")), text);
+        assert_eq!(actions.dictionary_word, None);
+
+        let actions = popup_actions(&lint(5, 9, replace("")), text);
+        assert_eq!(actions.dictionary_word, None);
+
+        let actions = popup_actions(&lint(5, 9, replace("look")), text);
+        assert_eq!(actions.dictionary_word.as_deref(), Some("book"));
+    }
+
+    fn dictionary(words: &[&str]) -> MutableDictionary {
+        let mut dictionary = MutableDictionary::new();
+        for word in words {
+            dictionary.append_word_str(word, DictWordMetadata::default());
+        }
+        dictionary
+    }
+
+    #[test]
+    fn dictionary_words_hide_only_the_fixes_that_change_them() {
+        let text = "We need book from Kubernetis.";
+        let user_dictionary = dictionary(&["book", "Kubernetis"]);
+        let insertion = lint(8, 12, replace("a book"));
+        let insert_after = lint(8, 12, Suggestion::InsertAfter(vec!['s']));
+        let new_spelling = lint(18, 28, replace("Kubernetes"));
+        let removal = lint(8, 12, Suggestion::Remove);
+        let other_word = lint(3, 7, replace("needs"));
+
+        let kept = drop_dictionary_word_changes(
+            vec![
+                insertion.clone(),
+                insert_after.clone(),
+                new_spelling,
+                removal,
+                other_word.clone(),
+            ],
+            text,
+            &user_dictionary,
+        );
+
+        assert_eq!(kept, vec![insertion, insert_after, other_word]);
+    }
+
+    #[test]
+    fn without_dictionary_words_every_lint_stays() {
+        let text = "We need book from Kubernetis.";
+        let lints = vec![
+            lint(8, 12, replace("a book")),
+            lint(18, 28, replace("Kubernetes")),
+        ];
+
+        let kept = drop_dictionary_word_changes(lints.clone(), text, &dictionary(&[]));
+
+        assert_eq!(kept, lints);
+    }
+
+    #[test]
     fn words_with_apostrophes_and_hyphens_are_single_words() {
         let actions = popup_actions(&lint(0, 7, replace("e-mail")), "e-maill me");
         assert_eq!(actions.dictionary_word.as_deref(), Some("e-maill"));
@@ -283,7 +416,7 @@ mod tests {
 
         assert_eq!(
             actions.fix_this_only.unwrap().1,
-            "Fix this only: \"a very long repla...\""
+            "Fix this only: \"a very ...\""
         );
     }
 
