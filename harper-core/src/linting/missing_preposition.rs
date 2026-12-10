@@ -5,6 +5,8 @@ use crate::expr::Expr;
 use crate::expr::OwnedExprExt;
 use crate::expr::SequenceExpr;
 use crate::patterns::AnyPattern;
+use crate::patterns::ModalVerb;
+use crate::patterns::Pattern;
 use crate::patterns::UPOSSet;
 use crate::{CharStringExt, Token, TokenStringExt};
 
@@ -57,6 +59,16 @@ impl ExprLinter for MissingPreposition {
         if aux
             .get_ch(source)
             .eq_any_ignore_ascii_case_str(&["has", "have", "had", "having"])
+        {
+            return None;
+        }
+
+        // After a modal verb the next content word is a verb in base form
+        // ("we should first display the sentence"), even when the tagger reads
+        // it as a noun, so the sequence is not a missing preposition.
+        if ModalVerb::default()
+            .matches(std::slice::from_ref(aux), source)
+            .is_some()
         {
             return None;
         }
@@ -173,5 +185,52 @@ mod tests {
             MissingPreposition::default(),
         );
         assert_no_lints("Our cats have green eyes.", MissingPreposition::default());
+    }
+
+    #[test]
+    fn allows_should_first_display_eva_193() {
+        assert_no_lints(
+            "we should first display the sentence.",
+            MissingPreposition::default(),
+        );
+        assert_no_lints(
+            "We should first display the full fixed sentence.",
+            MissingPreposition::default(),
+        );
+    }
+
+    #[test]
+    fn allows_other_modals_before_adjective_and_verb() {
+        for text in [
+            "We can first display the sentence.",
+            "We could first display the sentence.",
+            "We may first display the sentence.",
+            "We might first display the sentence.",
+            "We must first display the sentence.",
+            "We shall first display the sentence.",
+            "We will first display the sentence.",
+            "We would first display the sentence.",
+            "We cannot first display the sentence.",
+            "We shouldn't first display the sentence.",
+            "We can't first display the sentence.",
+            "We won't first display the sentence.",
+        ] {
+            assert_no_lints(text, MissingPreposition::default());
+        }
+    }
+
+    #[test]
+    fn still_flags_non_modal_aux() {
+        assert_lint_count(
+            "The town was famous its bridges.",
+            MissingPreposition::default(),
+            1,
+        );
+        assert_lint_count(
+            "The kids were interested music.",
+            MissingPreposition::default(),
+            1,
+        );
+        assert_lint_count("She is angry him.", MissingPreposition::default(), 1);
     }
 }
