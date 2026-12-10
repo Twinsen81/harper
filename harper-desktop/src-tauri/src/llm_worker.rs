@@ -11,14 +11,14 @@
 //! lints change, so most frames do not build a [`Document`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use harper_core::linting::Lint;
 use harper_core::spell::{Dictionary, MutableDictionary};
 use harper_core::{Dialect, Document, IgnoredLints};
-use harper_llm::{LLM_ORIGIN_TAG, LlmChecker, LlmConfig, batches, sentences};
+use harper_llm::{LLM_ORIGIN_TAG, LlmChecker, LlmConfig, batches, is_unreachable_error, sentences};
 use serde::Serialize;
 use tokio::runtime::{Builder, Runtime};
 
@@ -52,6 +52,11 @@ pub struct LlmWorker {
     retry_after: Arc<Mutex<Option<Instant>>>,
     /// The number of failed requests since the start.
     failures: Arc<AtomicU64>,
+    /// PROTOTYPE: the last finished request could not reach the server (see
+    /// [`Self::is_reachable`]).
+    unreachable: Arc<AtomicBool>,
+    /// PROTOTYPE: the number of requests that could not reach the server since the start.
+    unreachable_failures: Arc<AtomicU64>,
     /// The log of the `llm_check` events. Only the highlighter has one.
     log: Option<SuggestionLog>,
 }
@@ -80,6 +85,10 @@ struct LookupKey {
     ignored_epoch: u64,
     config: LlmConfig,
     dialect: Dialect,
+    /// PROTOTYPE: with [`LlmSettings::llm_only`] on, the number of requests that could not
+    /// reach the server. A new such failure starts a new lookup, so that the failed sentences
+    /// are sent again after [`RETRY_DELAY`] without a change of the text. Otherwise `0`.
+    unreachable_failures: u64,
 }
 
 impl LlmWorker {
@@ -96,8 +105,17 @@ impl LlmWorker {
             ignored_epoch: 0,
             retry_after: Default::default(),
             failures: Default::default(),
+            unreachable: Default::default(),
+            unreachable_failures: Default::default(),
             log: None,
         }
+    }
+
+    /// PROTOTYPE: whether the last finished request reached the LLM server (see
+    /// [`harper_llm::is_unreachable_error`]). A request that failed because of a bad answer
+    /// counts as reached. It is `true` before the first request.
+    pub fn is_reachable(&self) -> bool {
+        !self.unreachable.load(Ordering::SeqCst)
     }
 
     /// Writes one `llm_check` event per checked sentence to `log` while the log is enabled.
@@ -135,6 +153,11 @@ impl LlmWorker {
             ignored_epoch: self.ignored_epoch,
             config: settings.check.clone(),
             dialect,
+            unreachable_failures: if settings.llm_only {
+                self.unreachable_failures.load(Ordering::SeqCst)
+            } else {
+                0
+            },
         };
 
         let may_send = self.may_send();
@@ -263,6 +286,8 @@ impl LlmWorker {
         let checker = self.checker.clone();
         let retry_after = self.retry_after.clone();
         let failures = self.failures.clone();
+        let unreachable = self.unreachable.clone();
+        let unreachable_failures = self.unreachable_failures.clone();
         let config = config.clone();
         let log = self.log.clone();
 
@@ -270,10 +295,9 @@ impl LlmWorker {
             for batch in batches(&config, claimed) {
                 let started = Instant::now();
                 // Each failed batch is removed from the pending sentences, so it can be sent again.
-                let result = checker
-                    .check_batch(&config, dialect, batch.clone())
-                    .await
-                    .map_err(|error| format!("{error:#}"));
+                let result = checker.check_batch(&config, dialect, batch.clone()).await;
+                let is_unreachable = result.as_ref().is_err_and(is_unreachable_error);
+                let result = result.map_err(|error| format!("{error:#}"));
                 if let Err(error) = &result {
                     // The error can quote the LLM answer, which holds the user's text.
                     eprintln!(
@@ -283,6 +307,10 @@ impl LlmWorker {
                     *retry_after.lock().unwrap() = Some(Instant::now() + RETRY_DELAY);
                     failures.fetch_add(1, Ordering::SeqCst);
                 }
+                if is_unreachable {
+                    unreachable_failures.fetch_add(1, Ordering::SeqCst);
+                }
+                unreachable.store(is_unreachable, Ordering::SeqCst);
                 // PROTOTYPE: the time includes the wait for the request slot of the checker.
                 if let Some(log) = log.as_ref().filter(|log| log.is_enabled()) {
                     log.write(llm_check_events(&batch, &result, started.elapsed()));
@@ -632,17 +660,22 @@ mod tests {
     /// Starts an HTTP server that answers each request with a completion that corrects the
     /// first sentence to `corrected`. Returns the endpoint and the number of received requests.
     fn mock_server(corrected: &str) -> (String, Arc<AtomicUsize>) {
+        let fixes = serde_json::json!({ "fixes": [
+            { "id": 1, "text": corrected, "kind": "grammar", "why": "Past tense." }
+        ] });
+        answering_server(&fixes.to_string())
+    }
+
+    /// Starts an HTTP server that answers each request with a completion with the message
+    /// `content`. Returns the endpoint and the number of received requests.
+    fn answering_server(content: &str) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!(
             "http://{}/v1/chat/completions",
             listener.local_addr().unwrap()
         );
-        let fixes = serde_json::json!({ "fixes": [
-            { "id": 1, "text": corrected, "kind": "grammar", "why": "Past tense." }
-        ] });
         let body =
-            serde_json::json!({ "choices": [{ "message": { "content": fixes.to_string() } }] })
-                .to_string();
+            serde_json::json!({ "choices": [{ "message": { "content": content } }] }).to_string();
 
         let requests = Arc::new(AtomicUsize::new(0));
         let received = requests.clone();
@@ -900,6 +933,117 @@ mod tests {
             fix_all_state_until(&worker, &mut check, &settings, text, |_| true),
             LlmState::Unavailable
         );
+    }
+
+    /// Waits until `worker.is_reachable()` is `reachable` (at most five seconds).
+    fn wait_for_reachable(worker: &LlmWorker, reachable: bool) -> bool {
+        let started = Instant::now();
+        while worker.is_reachable() != reachable && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        worker.is_reachable()
+    }
+
+    #[test]
+    fn a_failed_request_makes_the_server_unreachable() {
+        // Nothing listens on port 9 (discard).
+        let worker = LlmWorker::new();
+        assert!(worker.is_reachable());
+
+        worker.check_now(
+            &enabled_settings(),
+            Dialect::American,
+            vec!["We goed home.".to_owned()],
+        );
+
+        assert!(!wait_for_reachable(&worker, false));
+    }
+
+    #[test]
+    fn an_answered_request_makes_the_server_reachable_again() {
+        let (endpoint, _) = mock_server("We went home.");
+        let mut settings = enabled_settings();
+        settings.check.endpoint = endpoint;
+        settings.check.timeout_ms = 5_000;
+        let worker = LlmWorker::new();
+        worker.unreachable.store(true, Ordering::SeqCst);
+
+        worker.check_now(
+            &settings,
+            Dialect::American,
+            vec!["We goed home.".to_owned()],
+        );
+
+        assert!(wait_for_reachable(&worker, true));
+    }
+
+    #[test]
+    fn a_bad_answer_keeps_the_server_reachable() {
+        let (endpoint, requests) = answering_server("I cannot help with that.");
+        let mut settings = enabled_settings();
+        settings.check.endpoint = endpoint;
+        settings.check.timeout_ms = 5_000;
+        let worker = LlmWorker::new();
+
+        worker.check_now(
+            &settings,
+            Dialect::American,
+            vec!["We goed home.".to_owned()],
+        );
+        let started = Instant::now();
+        while worker.failures.load(Ordering::SeqCst) == 0
+            && started.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(worker.failures.load(Ordering::SeqCst), 1);
+        assert!(worker.is_reachable());
+        assert_eq!(worker.unreachable_failures.load(Ordering::SeqCst), 0);
+    }
+
+    /// Lints an idle text once, so that its sentence is sent to port 9 (nothing listens
+    /// there), waits for the failure, and returns the sentences that the next lint finds
+    /// missing, with [`LlmSettings::llm_only`] set to `llm_only`.
+    fn missing_after_unreachable_failure(llm_only: bool) -> Vec<String> {
+        let text = "Yesterday we go to the office and fix the build.";
+        let mut settings = enabled_settings();
+        settings.idle_ms = 0;
+        settings.llm_only = llm_only;
+        let mut worker = LlmWorker::new();
+        let lint = |worker: &mut LlmWorker| {
+            worker.lints(
+                &settings,
+                Dialect::American,
+                text,
+                &IgnoredLints::new(),
+                || Document::new_markdown_default_curated(text),
+            )
+        };
+
+        lint(&mut worker);
+        assert!(
+            worker.texts[text].missing.is_empty(),
+            "the sentence was sent"
+        );
+        assert!(!wait_for_reachable(&worker, false));
+
+        lint(&mut worker);
+        worker.texts[text].missing.clone()
+    }
+
+    #[test]
+    fn llm_only_sends_the_sentences_again_after_an_unreachable_server() {
+        assert_eq!(
+            missing_after_unreachable_failure(true),
+            ["Yesterday we go to the office and fix the build."]
+        );
+    }
+
+    #[test]
+    fn without_llm_only_a_failed_sentence_waits_for_a_text_change_as_before() {
+        assert!(missing_after_unreachable_failure(false).is_empty());
     }
 
     #[test]

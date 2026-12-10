@@ -16,6 +16,10 @@ pub struct LlmSettings {
     /// Save a local log of the suggestions and the user's actions (see
     /// [`crate::suggestion_log`]). The log has the user's text in plain text.
     pub suggestion_log: bool,
+    /// PROTOTYPE: the experiment "LLM finds all errors" (see [`crate::llm_only`]). While the
+    /// LLM check is on and reachable, Harper's rules make no lints in the highlighter. An old
+    /// config without this field gets `true`.
+    pub llm_only: bool,
 }
 
 impl Default for LlmSettings {
@@ -28,6 +32,7 @@ impl Default for LlmSettings {
             },
             idle_ms: 1500,
             suggestion_log: false,
+            llm_only: true,
         }
     }
 }
@@ -44,6 +49,7 @@ mod tests {
         assert_eq!(value["idleMs"], 1500);
         assert_eq!(value["completeSentencesOnly"], false);
         assert_eq!(value["suggestionLog"], false);
+        assert_eq!(value["llmOnly"], true);
         assert!(value.get("check").is_none());
     }
 
@@ -54,6 +60,7 @@ mod tests {
         settings.check.model = "google/gemma-4-26b-a4b".to_owned();
         settings.idle_ms = 900;
         settings.suggestion_log = true;
+        settings.llm_only = false;
 
         let serialized = serde_json::to_string(&settings).unwrap();
 
@@ -69,5 +76,20 @@ mod tests {
 
         assert!(settings.check.enabled);
         assert!(!settings.suggestion_log);
+    }
+
+    #[test]
+    fn settings_without_the_llm_only_key_turn_it_on() {
+        let settings: LlmSettings =
+            serde_json::from_str("{\"enabled\": true, \"suggestionLog\": true}").unwrap();
+
+        assert!(settings.llm_only);
+    }
+
+    #[test]
+    fn llm_only_off_is_kept() {
+        let settings: LlmSettings = serde_json::from_str("{\"llmOnly\": false}").unwrap();
+
+        assert!(!settings.llm_only);
     }
 }

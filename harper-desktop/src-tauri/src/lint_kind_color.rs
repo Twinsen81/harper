@@ -57,6 +57,16 @@ pub fn lint_kind_color(lint_kind: LintKind) -> Color {
     }
 }
 
+/// PROTOTYPE: the color of the underline of a lint of the kind `lint_kind`. In the LLM-only
+/// mode (see [`crate::llm_only`]), every underline has the color of spelling errors.
+pub fn underline_color(lint_kind: LintKind, llm_only: bool) -> Color {
+    if llm_only {
+        lint_kind_color(LintKind::Spelling)
+    } else {
+        lint_kind_color(lint_kind)
+    }
+}
+
 pub fn lint_kind_color_from_key(lint_kind_key: &str) -> Option<Color> {
     LintKind::from_string_key(lint_kind_key).map(lint_kind_color)
 }
@@ -73,5 +83,33 @@ pub fn contrasting_text_color(color: Color) -> TextColor {
         TextColor::Black
     } else {
         TextColor::White
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn llm_only_underlines_have_the_spelling_color() {
+        let spelling = lint_kind_color(LintKind::Spelling);
+
+        for lint_kind in LINT_KINDS {
+            assert_eq!(underline_color(lint_kind, true), spelling);
+        }
+    }
+
+    #[test]
+    fn other_underlines_keep_the_color_of_their_kind() {
+        for lint_kind in LINT_KINDS {
+            assert_eq!(
+                underline_color(lint_kind, false),
+                lint_kind_color(lint_kind)
+            );
+        }
+        assert_ne!(
+            underline_color(LintKind::Grammar, false),
+            underline_color(LintKind::Grammar, true)
+        );
     }
 }

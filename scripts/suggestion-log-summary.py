@@ -12,6 +12,9 @@ The script prints:
   suggestion, the model's reason and what the user wrote;
 - a short summary of the AI checks and of "Fix all".
 
+With --mode, it uses only the events of one mode: "llm_only" (the experiment "LLM finds all
+errors") or "rules" (the normal mode).
+
 It uses the Python standard library only.
 """
 
@@ -39,6 +42,9 @@ COLUMNS = [
 AI_SOURCE = "AI check"
 AI_HIDDEN_SOURCE = "AI check (hidden)"
 
+# The values of --mode. Events without a "mode" field come from the normal mode ("rules").
+MODES = ["all", "rules", "llm_only"]
+
 
 def parse_args(argv):
     parser = argparse.ArgumentParser(description="Summarize the Harper Desktop suggestion log.")
@@ -52,6 +58,13 @@ def parse_args(argv):
         "--since",
         metavar="YYYY-MM-DD",
         help="only events on this local date or later",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=MODES,
+        default="all",
+        help='only events of this mode: "llm_only" (the experiment "LLM finds all errors") '
+        'or "rules" (the normal mode). Default: all events',
     )
     args = parser.parse_args(argv)
     if args.since is not None and not is_date(args.since):
@@ -98,6 +111,11 @@ def read_events(folder, since):
                     continue
                 events.append(event)
     return events
+
+
+def mode_of(event):
+    """The mode of the highlighter when the event was logged."""
+    return event.get("mode", "rules")
 
 
 def warn(message):
@@ -202,8 +220,11 @@ def main(argv=None):
         return 1
 
     events = read_events(args.dir, args.since)
+    if args.mode != "all":
+        events = [event for event in events if mode_of(event) == args.mode]
     period = f" since {args.since}" if args.since else ""
-    print(f"{len(events)} events{period} in {args.dir}")
+    mode = f" in mode {args.mode}" if args.mode != "all" else ""
+    print(f"{len(events)} events{period}{mode} in {args.dir}")
     print()
     print_source_table(counts_by_source(events))
     print()

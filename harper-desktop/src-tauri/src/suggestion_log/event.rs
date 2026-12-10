@@ -8,6 +8,8 @@ use harper_core::linting::{Lint, Suggestion};
 use harper_llm::{LLM_ORIGIN_TAG, Outcome, SentenceFix};
 use serde::Serialize;
 
+use crate::llm_only::LintMode;
+
 /// Where a suggestion comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -227,6 +229,10 @@ pub enum Event {
 pub struct Record {
     /// The local time in RFC 3339 format, with milliseconds and the UTC offset.
     pub time: String,
+    /// PROTOTYPE: `llm_only` while the highlighter is in the LLM-only mode (see
+    /// [`crate::llm_only`]). Not written in the normal mode.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<LintMode>,
     #[serde(flatten)]
     pub event: Event,
 }
@@ -352,9 +358,24 @@ mod tests {
     fn to_json(event: Event) -> Value {
         serde_json::to_value(Record {
             time: "2026-12-08T10:00:00.000+01:00".to_owned(),
+            mode: None,
             event,
         })
         .unwrap()
+    }
+
+    #[test]
+    fn llm_only_mode_is_written_before_the_event() {
+        let json = serde_json::to_value(Record {
+            time: "2026-12-08T10:00:00.000+01:00".to_owned(),
+            mode: Some(LintMode::LlmOnly),
+            event: Event::Shown(info()),
+        })
+        .unwrap();
+
+        assert_eq!(json["mode"], "llm_only");
+        assert_eq!(json["event"], "shown");
+        assert!(to_json(Event::Shown(info())).get("mode").is_none());
     }
 
     /// The keys of a JSON object, sorted.

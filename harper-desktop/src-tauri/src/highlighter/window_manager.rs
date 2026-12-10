@@ -12,6 +12,7 @@ use super::AddToDictionary;
 use super::DisableRule;
 use super::Error;
 use super::IgnoreLint;
+use super::LlmOnlyHooks;
 use super::OpenSettings;
 use super::RefreshConfig;
 use super::ReportAction;
@@ -45,6 +46,7 @@ pub struct WindowManager {
     open_settings: OpenSettings,
     start_fix_all: StartFixAll,
     report_action: ReportAction,
+    llm_only: LlmOnlyHooks,
 }
 
 pub struct WindowManagerCallbacks {
@@ -56,6 +58,8 @@ pub struct WindowManagerCallbacks {
     pub open_settings: OpenSettings,
     pub start_fix_all: StartFixAll,
     pub report_action: ReportAction,
+    /// PROTOTYPE: the hooks of the LLM-only mode.
+    pub llm_only: LlmOnlyHooks,
 }
 
 impl WindowManager {
@@ -84,6 +88,7 @@ impl WindowManager {
             open_settings: callbacks.open_settings,
             start_fix_all: callbacks.start_fix_all,
             report_action: callbacks.report_action,
+            llm_only: callbacks.llm_only,
         })
     }
 
@@ -107,6 +112,7 @@ impl WindowManager {
                 open_settings: self.open_settings,
                 start_fix_all: self.start_fix_all,
                 report_action: self.report_action,
+                llm_only: self.llm_only,
             },
         );
 
@@ -326,7 +332,8 @@ impl WindowManagerApp {
                 callbacks.open_settings,
                 callbacks.start_fix_all,
                 callbacks.report_action,
-            ),
+            )
+            .with_llm_only(callbacks.llm_only),
             os_broker,
             lint_text: callbacks.lint_text,
             last_config_poll: Instant::now(),

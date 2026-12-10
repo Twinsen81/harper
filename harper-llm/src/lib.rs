@@ -30,5 +30,7 @@ pub mod prompt;
 pub mod response;
 
 pub use check::{Outcome, Prepared, SentenceFix, interpret, prepare};
-pub use checker::{LLM_ORIGIN_TAG, LlmChecker, Lookup, Sentence, batches, sentences};
+pub use checker::{
+    LLM_ORIGIN_TAG, LlmChecker, Lookup, Sentence, batches, is_unreachable_error, sentences,
+};
 pub use config::LlmConfig;

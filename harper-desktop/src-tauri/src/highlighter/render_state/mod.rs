@@ -20,12 +20,13 @@ use self::{
     },
 };
 use super::{
-    AddToDictionary, DisableRule, IgnoreLint, OpenSettings, PendingFixAll, ReportAction,
-    StartFixAll,
+    AddToDictionary, DisableRule, IgnoreLint, LlmOnlyHooks, OpenSettings, PendingFixAll,
+    PendingLlmOnlyPreview, ReportAction, StartFixAll,
 };
 use crate::{
     fix_all::{LineEdit, PreviewPart, VisibleLint, preview},
     lint_kind_color::lint_kind_color,
+    llm_only::{PopupActions, checking_label, popup_actions},
     rect::{ActionableLint, Rect},
     suggestion_log::{FixAllResult, UserAction},
 };
@@ -102,6 +103,9 @@ pub struct RenderState {
     /// PROTOTYPE: called for each popup action and each end of "Fix all", for the suggestion
     /// log.
     report_action: ReportAction,
+
+    /// PROTOTYPE: the hooks of the LLM-only mode, or `None` for a highlighter without it.
+    llm_only: Option<LlmOnlyHooks>,
 }
 
 /// PROTOTYPE: a "Fix all" request for the text field with the text `source_text`.
@@ -116,6 +120,12 @@ struct FixAllPreview {
     source_text: String,
     edits: Vec<LineEdit>,
     sentences: Vec<Vec<PreviewPart>>,
+    /// LLM-only mode: the number of sentences that the LLM still checks.
+    checking: usize,
+    /// LLM-only mode: gives new edits while sentences are checked. `None` when all are done.
+    live: Option<PendingLlmOnlyPreview>,
+    /// LLM-only mode: the actions for the clicked underline. `None` in a "Fix all" preview.
+    actions: Option<PopupActions>,
 }
 
 impl RenderState {
@@ -148,9 +158,24 @@ impl RenderState {
             fix_all: None,
             fix_all_preview: None,
             report_action,
+            llm_only: None,
         };
         state.set_lints(rects);
         state
+    }
+
+    /// PROTOTYPE: adds the hooks of the LLM-only mode. Without them, the state never uses the
+    /// LLM-only popup.
+    pub fn with_llm_only(mut self, hooks: LlmOnlyHooks) -> Self {
+        self.llm_only = Some(hooks);
+        self
+    }
+
+    /// PROTOTYPE: whether the highlighter is in the LLM-only mode now.
+    fn is_llm_only(&self) -> bool {
+        self.llm_only
+            .as_ref()
+            .is_some_and(|hooks| (hooks.is_active)())
     }
 
     /// Saves successful accessibility reads while retaining the previous lints after a failed read.
@@ -282,21 +307,102 @@ impl RenderState {
             return;
         }
 
-        let visible = self
-            .lints()
-            .iter()
-            .filter(|lint| lint.source_text == source_text)
-            .map(|lint| VisibleLint {
-                rule_name: lint.rule_name.clone(),
-                lint: lint.lint.clone(),
-            })
-            .collect();
+        let visible = self.visible_lints(&source_text);
         let pending = (self.start_fix_all)(&source_text, visible);
         self.fix_all = Some(FixAllSession {
             source_text,
             pending,
         });
         self.poll_fix_all();
+    }
+
+    /// The lints of the latest read in the text field with the text `source_text`.
+    fn visible_lints(&self, source_text: &str) -> Vec<VisibleLint> {
+        self.lints()
+            .iter()
+            .filter(|lint| lint.source_text == source_text)
+            .map(|lint| VisibleLint {
+                rule_name: lint.rule_name.clone(),
+                lint: lint.lint.clone(),
+            })
+            .collect()
+    }
+
+    /// PROTOTYPE: in the LLM-only mode, opens the preview of all LLM fixes of the text field of
+    /// the lint at `index` in place of the lint cards. The preview shows the fixes that are
+    /// ready; while the LLM checks other sentences, [`Self::poll_fix_all`] updates it.
+    ///
+    /// Without the LLM-only mode, without a writer, or without anything to fix, the popup shows
+    /// the lint cards as before.
+    fn start_llm_only_preview(&mut self, index: usize) {
+        if !self.is_llm_only() {
+            return;
+        }
+        let Some(lint) = self.lints().get(index) else {
+            return;
+        };
+        if lint.fix_all_writer().is_none() {
+            return;
+        }
+        let source_text = lint.source_text.clone();
+        let actions = popup_actions(&lint.lint, &source_text);
+        let visible = self.visible_lints(&source_text);
+        let Some(hooks) = self.llm_only.as_mut() else {
+            return;
+        };
+
+        let mut pending = (hooks.start_preview)(&source_text, visible);
+        let first = pending().unwrap_or_default();
+        if first.edits.is_empty() && first.checking == 0 {
+            eprintln!("LLM only: nothing to fix, the lint card is shown");
+            (self.report_action)(&UserAction::FixAll {
+                source_text,
+                result: FixAllResult::NothingToFix,
+            });
+            return;
+        }
+
+        eprintln!(
+            "LLM only: showing the preview of {} edits, {} sentences wait",
+            first.edits.len(),
+            first.checking
+        );
+        (self.report_action)(&UserAction::FixAll {
+            source_text: source_text.clone(),
+            result: FixAllResult::PreviewShown(first.edits.clone()),
+        });
+        self.fix_all_preview = Some(FixAllPreview {
+            sentences: preview(&source_text, &first.edits),
+            source_text,
+            edits: first.edits,
+            checking: first.checking,
+            live: (first.checking > 0).then_some(pending),
+            actions: Some(actions),
+        });
+        self.invalidate_popup_bounds();
+    }
+
+    /// PROTOTYPE: updates the LLM-only preview with the new edits, when the LLM checked more
+    /// sentences. Returns whether the display needs repainting.
+    fn poll_llm_only_preview(&mut self) -> bool {
+        let Some(preview) = self.fix_all_preview.as_mut() else {
+            return false;
+        };
+        let Some(update) = preview.live.as_mut().and_then(|pending| pending()) else {
+            return false;
+        };
+        if update.checking == 0 {
+            preview.live = None;
+        }
+        if update.edits == preview.edits && update.checking == preview.checking {
+            return false;
+        }
+
+        preview.sentences = crate::fix_all::preview(&preview.source_text, &update.edits);
+        preview.edits = update.edits;
+        preview.checking = update.checking;
+        self.invalidate_popup_bounds();
+        true
     }
 
     /// PROTOTYPE: asks the waiting "Fix all" request for its edits. When they are ready, the
@@ -306,7 +412,14 @@ impl RenderState {
     /// preview.
     ///
     /// Returns whether the display needs repainting.
+    ///
+    /// In the LLM-only mode, this also updates the preview (see [`Self::start_llm_only_preview`]).
     pub fn poll_fix_all(&mut self) -> bool {
+        let preview_changed = self.poll_llm_only_preview();
+        self.poll_fix_all_session() || preview_changed
+    }
+
+    fn poll_fix_all_session(&mut self) -> bool {
         let Some(session) = self.fix_all.as_mut() else {
             return false;
         };
@@ -345,6 +458,9 @@ impl RenderState {
                 sentences: preview(&source_text, &edits),
                 source_text,
                 edits,
+                checking: 0,
+                live: None,
+                actions: None,
             });
             self.invalidate_popup_bounds();
             return true;
@@ -432,7 +548,8 @@ impl RenderState {
             self.close_popup();
             return;
         }
-        if self.highlighted_lint != highlighted_lint {
+        let new_session = self.highlighted_lint != highlighted_lint;
+        if new_session {
             self.cancel_fix_all_preview();
             self.current_tip = choose_tip();
         }
@@ -442,6 +559,9 @@ impl RenderState {
         self.current_sidebar_position = FIRST_ROW_OFFSET;
         self.flyout_height = None;
         self.last_render = None;
+        if new_session && let Some(index) = highlighted_lint {
+            self.start_llm_only_preview(index);
+        }
     }
 
     /// Clears all popup-session state, including a selected tip, for every close path.
@@ -604,7 +724,18 @@ impl RenderState {
         let Some(preview) = &self.fix_all_preview else {
             return;
         };
-        let layout = PreviewLayout::new(ui.painter(), &preview.sentences);
+        let mut layout = PreviewLayout::new(ui.painter(), &preview.sentences);
+        if let Some(actions) = &preview.actions {
+            layout = layout.with_llm_only(
+                ui.painter(),
+                checking_label(preview.checking).as_deref(),
+                actions
+                    .fix_this_only
+                    .as_ref()
+                    .map(|(_, label)| label.as_str()),
+                actions.dictionary_word.is_some(),
+            );
+        }
         let rect = preview_rect(
             &to_window_space(&self.lints()[index].rect, window_rect),
             egui::Rect::from_min_size(egui::Pos2::ZERO, window_rect.size()),
@@ -625,14 +756,54 @@ impl RenderState {
         }
 
         match action {
-            Some(PreviewAction::Apply) => {
-                eprintln!("Popup: apply the Fix all preview");
-                self.apply_fix_all_preview();
-            }
-            Some(PreviewAction::Cancel) => self.dismiss_popup(),
+            Some(action) => self.run_preview_action(index, action),
             None => return,
         }
         ui.ctx().request_repaint();
+    }
+
+    /// PROTOTYPE: runs the button `action` of the preview of the lint at `index`.
+    fn run_preview_action(&mut self, index: usize, action: PreviewAction) {
+        match action {
+            PreviewAction::Apply => {
+                eprintln!("Popup: apply the Fix all preview");
+                self.apply_fix_all_preview();
+            }
+            PreviewAction::Cancel => self.dismiss_popup(),
+            PreviewAction::FixThisOnly => {
+                let suggestion = self
+                    .fix_all_preview
+                    .as_ref()
+                    .and_then(|preview| preview.actions.as_ref())
+                    .and_then(|actions| actions.fix_this_only.clone());
+                match suggestion {
+                    Some((suggestion, _)) => {
+                        self.handle_action(index, LintCardAction::ApplySuggestion(suggestion));
+                    }
+                    None => self.close_popup(),
+                }
+            }
+            PreviewAction::AddToDictionary => {
+                let word = self
+                    .fix_all_preview
+                    .as_ref()
+                    .and_then(|preview| preview.actions.as_ref())
+                    .and_then(|actions| actions.dictionary_word.clone());
+                if let (Some(word), Some((rule_name, lint, source_text))) =
+                    (word, self.lint_parts(index))
+                {
+                    eprintln!("Popup: add to dictionary");
+                    (self.add_to_dictionary)(&word);
+                    (self.report_action)(&UserAction::AddedToDictionary {
+                        rule_name,
+                        lint,
+                        source_text,
+                        word,
+                    });
+                }
+                self.close_popup();
+            }
+        }
     }
 
     /// Draws highlights and the active popup from the same state used by hit-testing so visible
@@ -646,11 +817,13 @@ impl RenderState {
     /// Once it reaches its target, an unchanged popup needs no ongoing repaint.
     pub fn render(&mut self, ui: &mut egui::Ui, screen_rects: &[egui::Rect], window: usize) {
         let window_rect = screen_rects[window];
+        let llm_only = self.is_llm_only();
         for positioned_lint in self.lints() {
             draw_highlight(
                 ui,
                 &to_window_space(&positioned_lint.rect, window_rect),
                 &positioned_lint.lint,
+                llm_only,
             );
         }
 
@@ -803,7 +976,7 @@ fn lint_kind_color32(lint_kind: LintKind) -> egui::Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fix_all::{LineEdit, TextEdit};
+    use crate::fix_all::{LineEdit, LlmOnlyEdits, TextEdit};
     use harper_core::{
         Span,
         linting::{Lint, Suggestion},
@@ -1707,6 +1880,310 @@ mod tests {
 
         let reported = fix_all_reports(None, Ok(()), |state, _| state.start_fix_all(0));
         assert_eq!(reported, [fix_all_action(FixAllResult::Busy)]);
+    }
+
+    /// The fixes that the next polls of an LLM-only preview return, in order.
+    type Updates = Rc<RefCell<std::collections::VecDeque<LlmOnlyEdits>>>;
+    type Applied = Rc<RefCell<Vec<Suggestion>>>;
+    type Words = Rc<RefCell<Vec<String>>>;
+
+    /// An LLM lint on "teh" in "teh word" with the fix "the", a writer that records its edits
+    /// in `writes`, and a suggestion callback that records the applied suggestion in `applied`.
+    fn llm_lint(writes: &Writes, applied: &Applied) -> ActionableLint {
+        let applied = applied.clone();
+        let writes = writes.clone();
+        ActionableLint::new(
+            Rect::new(100.0, 100.0, 40.0, 20.0),
+            harper_llm::LLM_ORIGIN_TAG.to_owned(),
+            Lint {
+                span: Span::new(0, 3),
+                message: "[LLM] Spelling.".to_owned(),
+                suggestions: vec![Suggestion::ReplaceWith("the".chars().collect())],
+                ..Lint::default()
+            },
+            "teh word".to_owned(),
+            move |suggestion| applied.borrow_mut().push(suggestion),
+        )
+        .with_fix_all_writer(Rc::new(move |edits| {
+            writes.borrow_mut().push(edits.to_vec());
+            Ok(())
+        }))
+    }
+
+    /// A state in the LLM-only mode when `active`. Its previews return the fixes in `updates`,
+    /// it records the words added to the dictionary in `words` and the reported actions in
+    /// `reported`.
+    fn llm_only_state(
+        lints: Vec<ActionableLint>,
+        active: bool,
+        updates: &Updates,
+        words: &Words,
+        reported: &Reported,
+    ) -> RenderState {
+        let updates = updates.clone();
+        let words = words.clone();
+        let reported = reported.clone();
+        RenderState::new(
+            lints,
+            Box::new(|_, _| {}),
+            Box::new(move |word| words.borrow_mut().push(word.to_owned())),
+            Box::new(|_| {}),
+            Box::new(|| {}),
+            Box::new(|_, _| Box::new(|| None)),
+            Box::new(move |action| reported.borrow_mut().push(action.clone())),
+        )
+        .with_llm_only(LlmOnlyHooks {
+            is_active: Box::new(move || active),
+            start_preview: Box::new(move |text, visible| {
+                assert_eq!(text, "teh word");
+                assert_eq!(visible.len(), 1);
+                let updates = updates.clone();
+                Box::new(move || updates.borrow_mut().pop_front())
+            }),
+        })
+    }
+
+    fn ready_edits(edits: Vec<LineEdit>, checking: usize) -> Updates {
+        Rc::new(RefCell::new(
+            [LlmOnlyEdits { edits, checking }].into_iter().collect(),
+        ))
+    }
+
+    #[test]
+    fn llm_only_click_opens_the_preview_with_the_two_actions_at_once() {
+        let reported = Reported::default();
+        let mut state = llm_only_state(
+            vec![llm_lint(&Writes::default(), &Applied::default())],
+            true,
+            &ready_edits(one_edit(), 0),
+            &Words::default(),
+            &reported,
+        );
+
+        state.set_highlighted_lint(Some(0));
+
+        let preview = state.fix_all_preview.as_ref().unwrap();
+        assert_eq!(preview.edits, one_edit());
+        assert_eq!(preview.checking, 0);
+        assert!(preview.live.is_none());
+        assert_eq!(
+            preview.actions,
+            Some(PopupActions {
+                fix_this_only: Some((
+                    Suggestion::ReplaceWith("the".chars().collect()),
+                    "Fix this only: \"the\"".to_owned()
+                )),
+                dictionary_word: Some("teh".to_owned()),
+            })
+        );
+        assert_eq!(
+            *reported.borrow(),
+            [fix_all_action(FixAllResult::PreviewShown(one_edit()))]
+        );
+    }
+
+    #[test]
+    fn without_the_llm_only_mode_the_click_shows_the_lint_card() {
+        let reported = Reported::default();
+        let mut state = llm_only_state(
+            vec![llm_lint(&Writes::default(), &Applied::default())],
+            false,
+            &ready_edits(one_edit(), 0),
+            &Words::default(),
+            &reported,
+        );
+
+        state.set_highlighted_lint(Some(0));
+
+        assert!(state.has_popup());
+        assert!(state.fix_all_preview.is_none());
+        assert!(reported.borrow().is_empty());
+    }
+
+    #[test]
+    fn llm_only_apply_writes_all_fixes() {
+        let writes = Writes::default();
+        let applied = Applied::default();
+        let mut state = llm_only_state(
+            vec![llm_lint(&writes, &applied)],
+            true,
+            &ready_edits(one_edit(), 0),
+            &Words::default(),
+            &Reported::default(),
+        );
+        state.set_highlighted_lint(Some(0));
+
+        state.run_preview_action(0, PreviewAction::Apply);
+
+        assert_eq!(*writes.borrow(), [one_edit()]);
+        assert!(applied.borrow().is_empty());
+        assert!(!state.has_popup());
+    }
+
+    #[test]
+    fn llm_only_fix_this_only_applies_the_clicked_fix_only() {
+        let writes = Writes::default();
+        let applied = Applied::default();
+        let reported = Reported::default();
+        let mut state = llm_only_state(
+            vec![llm_lint(&writes, &applied)],
+            true,
+            &ready_edits(one_edit(), 0),
+            &Words::default(),
+            &reported,
+        );
+        state.set_highlighted_lint(Some(0));
+
+        state.run_preview_action(0, PreviewAction::FixThisOnly);
+
+        assert_eq!(
+            *applied.borrow(),
+            [Suggestion::ReplaceWith("the".chars().collect())]
+        );
+        assert!(writes.borrow().is_empty());
+        assert!(!state.has_popup());
+        assert!(matches!(reported.borrow()[1], UserAction::Applied { .. }));
+        assert_eq!(
+            reported.borrow()[2],
+            fix_all_action(FixAllResult::PreviewCancelled(one_edit()))
+        );
+    }
+
+    #[test]
+    fn llm_only_add_to_dictionary_adds_the_clicked_word() {
+        let writes = Writes::default();
+        let words = Words::default();
+        let reported = Reported::default();
+        let mut state = llm_only_state(
+            vec![llm_lint(&writes, &Applied::default())],
+            true,
+            &ready_edits(one_edit(), 0),
+            &words,
+            &reported,
+        );
+        state.set_highlighted_lint(Some(0));
+
+        state.run_preview_action(0, PreviewAction::AddToDictionary);
+
+        assert_eq!(*words.borrow(), ["teh"]);
+        assert!(writes.borrow().is_empty());
+        assert!(!state.has_popup());
+        assert!(matches!(
+            &reported.borrow()[1],
+            UserAction::AddedToDictionary { word, .. } if word == "teh"
+        ));
+    }
+
+    #[test]
+    fn llm_only_preview_closed_by_escape_or_a_text_change_writes_nothing() {
+        let close: [fn(&mut RenderState, &Writes); 2] = [
+            |state, _| state.dismiss_popup(),
+            |state, writes| {
+                state.set_lints(vec![lint_in(100.0, "teh words", writes)]);
+            },
+        ];
+        for close in close {
+            let writes = Writes::default();
+            let mut state = llm_only_state(
+                vec![llm_lint(&writes, &Applied::default())],
+                true,
+                &ready_edits(one_edit(), 0),
+                &Words::default(),
+                &Reported::default(),
+            );
+            state.set_highlighted_lint(Some(0));
+
+            close(&mut state, &writes);
+            state.apply_fix_all_preview();
+
+            assert!(writes.borrow().is_empty());
+            assert!(state.fix_all_preview.is_none());
+        }
+    }
+
+    #[test]
+    fn llm_only_preview_shows_new_fixes_when_waiting_sentences_are_checked() {
+        let updates = ready_edits(Vec::new(), 2);
+        let mut state = llm_only_state(
+            vec![llm_lint(&Writes::default(), &Applied::default())],
+            true,
+            &updates,
+            &Words::default(),
+            &Reported::default(),
+        );
+        state.set_highlighted_lint(Some(0));
+        assert_eq!(state.fix_all_preview.as_ref().unwrap().checking, 2);
+        // No new result yet.
+        assert!(!state.poll_fix_all());
+
+        updates.borrow_mut().push_back(LlmOnlyEdits {
+            edits: one_edit(),
+            checking: 0,
+        });
+        assert!(state.poll_fix_all());
+
+        let preview = state.fix_all_preview.as_ref().unwrap();
+        assert_eq!(preview.edits, one_edit());
+        assert_eq!(
+            preview.sentences,
+            crate::fix_all::preview("teh word", &one_edit())
+        );
+        assert_eq!(preview.checking, 0);
+        assert!(preview.live.is_none());
+        assert!(state.popup_layout().is_none());
+        assert!(!state.poll_fix_all());
+    }
+
+    #[test]
+    fn llm_only_click_without_fixes_shows_the_lint_card() {
+        let reported = Reported::default();
+        let mut state = llm_only_state(
+            vec![llm_lint(&Writes::default(), &Applied::default())],
+            true,
+            &ready_edits(Vec::new(), 0),
+            &Words::default(),
+            &reported,
+        );
+
+        state.set_highlighted_lint(Some(0));
+
+        assert!(state.has_popup());
+        assert!(state.fix_all_preview.is_none());
+        assert_eq!(
+            *reported.borrow(),
+            [fix_all_action(FixAllResult::NothingToFix)]
+        );
+    }
+
+    #[test]
+    fn click_on_fix_this_only_in_the_painted_llm_only_preview() {
+        let context = egui::Context::default();
+        let applied = Applied::default();
+        let mut state = llm_only_state(
+            vec![llm_lint(&Writes::default(), &applied)],
+            true,
+            &ready_edits(one_edit(), 1),
+            &Words::default(),
+            &Reported::default(),
+        );
+        state.set_highlighted_lint(Some(0));
+        for _ in 0..30 {
+            paint_frame(&mut state, &context, 0, Vec::new());
+        }
+        let card = state.popup_layout().unwrap().list;
+
+        // The actions row is above the button row (40 points) at the bottom of the card.
+        click_at(
+            &mut state,
+            &context,
+            card.left_bottom() + egui::vec2(40.0, -57.0),
+        );
+
+        assert_eq!(
+            *applied.borrow(),
+            [Suggestion::ReplaceWith("the".chars().collect())]
+        );
+        assert!(!state.has_popup());
     }
 
     #[test]

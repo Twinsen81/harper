@@ -12,6 +12,7 @@ use chrono::{Local, NaiveDate, SecondsFormat};
 
 use super::cleanup::{expired_files, file_name};
 use super::event::{Event, Record};
+use crate::llm_only::LintMode;
 
 /// The number of records that can wait for the writer thread. When it is full, new records
 /// are dropped, so that the highlighter never waits.
@@ -31,6 +32,8 @@ pub struct SuggestionLog {
 
 struct Shared {
     enabled: AtomicBool,
+    /// PROTOTYPE: the highlighter is in the LLM-only mode (see [`crate::llm_only`]).
+    llm_only: AtomicBool,
     /// `None` when the log has no folder.
     sender: Option<SyncSender<Message>>,
     drop_reported: AtomicBool,
@@ -75,6 +78,7 @@ impl SuggestionLog {
         Self {
             shared: Arc::new(Shared {
                 enabled: AtomicBool::new(false),
+                llm_only: AtomicBool::new(false),
                 sender,
                 drop_reported: AtomicBool::new(false),
             }),
@@ -89,6 +93,21 @@ impl SuggestionLog {
         self.shared.enabled.load(Ordering::Relaxed)
     }
 
+    /// PROTOTYPE: sets the mode that the next records get in their `mode` field.
+    pub fn set_mode(&self, mode: LintMode) {
+        self.shared
+            .llm_only
+            .store(mode == LintMode::LlmOnly, Ordering::Relaxed);
+    }
+
+    /// The `mode` field of a new record: only the LLM-only mode is written.
+    fn record_mode(&self) -> Option<LintMode> {
+        self.shared
+            .llm_only
+            .load(Ordering::Relaxed)
+            .then_some(LintMode::LlmOnly)
+    }
+
     /// Adds the local time to each event and queues the records. Does nothing when the log is
     /// disabled.
     pub fn write(&self, events: Vec<Event>) {
@@ -99,12 +118,14 @@ impl SuggestionLog {
             return;
         };
 
+        let mode = self.record_mode();
         for event in events {
             let now = Local::now();
             let message = Message::Record {
                 date: now.date_naive(),
                 record: Box::new(Record {
                     time: now.to_rfc3339_opts(SecondsFormat::Millis, false),
+                    mode,
                     event,
                 }),
             };
@@ -274,6 +295,32 @@ mod tests {
         let time = lines[0]["time"].as_str().unwrap();
         assert!(chrono::DateTime::parse_from_rfc3339(time).is_ok(), "{time}");
         assert!(time.starts_with(&Local::now().date_naive().to_string()));
+    }
+
+    #[test]
+    fn records_have_the_llm_only_mode_only_in_that_mode() {
+        let folder = temp_folder("mode").join("suggestion-log");
+        let log = SuggestionLog::start(folder.clone());
+        log.set_enabled(true);
+
+        log.write(vec![event(FixAllOutcome::Busy)]);
+        log.set_mode(LintMode::LlmOnly);
+        log.write(vec![event(FixAllOutcome::Busy)]);
+        log.set_mode(LintMode::Rules);
+        log.write(vec![event(FixAllOutcome::Busy)]);
+        log.flush();
+
+        let modes: Vec<Option<String>> = fs::read_to_string(today_file(&folder))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let value: serde_json::Value = serde_json::from_str(line).unwrap();
+                value
+                    .get("mode")
+                    .map(|mode| mode.as_str().unwrap().to_owned())
+            })
+            .collect();
+        assert_eq!(modes, [None, Some("llm_only".to_owned()), None]);
     }
 
     #[test]

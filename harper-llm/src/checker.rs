@@ -303,6 +303,17 @@ fn is_connection_error(error: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether the request failed because the server could not be reached: no connection was
+/// possible, or the server did not answer in time. An error answer of the server or a model
+/// answer that cannot be read is not such an error.
+pub fn is_unreachable_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| error.is_connect() || error.is_timeout())
+    })
+}
+
 /// Splits sentences into request batches of at most [`LlmConfig::batch_size`] sentences
 /// and [`LlmConfig::max_batch_chars`] characters. A longer sentence gets its own batch.
 pub fn batches(config: &LlmConfig, sentences: Vec<String>) -> Vec<Vec<String>> {
@@ -823,5 +834,40 @@ mod tests {
         let error = result.unwrap_err();
         assert!(is_connection_error(&error));
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn refused_connection_and_timeout_mean_unreachable() {
+        let refused = LlmConfig {
+            enabled: true,
+            endpoint: format!("http://{}/v1/chat/completions", free_address()),
+            ..LlmConfig::default()
+        };
+        let error = LlmChecker::default().warm_up(&refused).await.unwrap_err();
+        assert!(is_unreachable_error(&error));
+
+        // The server accepts the connection but never answers.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent = LlmConfig {
+            enabled: true,
+            endpoint: format!(
+                "http://{}/v1/chat/completions",
+                listener.local_addr().unwrap()
+            ),
+            timeout_ms: 200,
+            ..LlmConfig::default()
+        };
+        let error = LlmChecker::default().warm_up(&silent).await.unwrap_err();
+        assert!(is_unreachable_error(&error));
+    }
+
+    #[test]
+    fn bad_answers_do_not_mean_unreachable() {
+        assert!(!is_unreachable_error(&anyhow!(
+            "The LLM answer has no JSON object with fixes: Hello"
+        )));
+        assert!(!is_unreachable_error(&anyhow!(
+            "The LLM server returned 500 Internal Server Error: model crashed"
+        )));
     }
 }
