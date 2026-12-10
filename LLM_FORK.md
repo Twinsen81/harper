@@ -113,8 +113,31 @@ Settings > General > "AI check (prototype)":
   LM Studio loads the model on the first request. If it is empty, Harper uses the model that
   LM Studio has loaded.
 - **Wait after typing**: the AI check starts after this time without changes. 600 ms is good.
+- **LLM finds all errors (experiment)**: on by default. See "Experiment: LLM finds all errors".
 
 To turn off the AI check from a suggestion, use "Turn off AI check" in its popup.
+
+### Experiment: LLM finds all errors
+
+With this setting on and the AI check on, Harper's rules (also the spell check) make no
+underlines in the other apps. Only the model finds errors:
+
+- Each fix of the model is one underline. All underlines are red. A sentence that the model
+  has not checked yet has no underline.
+- A click on an underline shows the "Fix all" preview of the text field at once: each changed
+  sentence in full, with the removed text struck through and the inserted text highlighted.
+  "Apply" writes all fixes. While the model checks other sentences of the field, the preview
+  shows the fixes that are ready and "Checking N more sentences...", and it adds the new fixes
+  when they arrive.
+- Below the preview: "Fix this only" writes only the fix of the clicked underline, and "Add to
+  dictionary" adds the clicked word to your dictionary (only for a fix that replaces one word).
+  A fix that only changes a word of your dictionary is not shown.
+- Escape, a click outside and a change of the text close the popup and write nothing.
+
+When the AI check is off, or when the last request to the model server failed, Harper uses its
+rules as before, also with the setting on. Harper writes each change of the mode to its log
+("Lint mode: ..."). Harper's editor window does not use the experiment. With the setting off,
+Harper works as before.
 
 Settings > General > "Suggestion log (prototype)":
 
@@ -165,6 +188,12 @@ The events (the `event` field of each line):
   and `duration_ms`. The time is the time of the request for the whole batch of sentences,
   with the wait for an earlier request.
 
+In the mode of "LLM finds all errors", each line also has `"mode": "llm_only"`. Lines without
+`mode` come from the normal mode (Harper's rules and the AI check). In the LLM-only mode, a
+click on an underline gives a `fix_all` click (`preview_shown`, then its end); "Fix this only" gives
+`applied` and "Add to dictionary" gives `added_to_dictionary`, each followed by
+`preview_cancelled`.
+
 How the manual edits are found: when the text of the same text field changes and the edit
 touches an underlined text, Harper waits until the text has not changed for 3 seconds while the
 field is on screen. Then it compares the new text with the suggestions. When the field becomes
@@ -184,7 +213,11 @@ Summary script (Python 3 standard library only):
 python3 scripts/suggestion-log-summary.py
 python3 scripts/suggestion-log-summary.py --since 2026-12-08
 python3 scripts/suggestion-log-summary.py --dir scripts/testdata/suggestion-log
+python3 scripts/suggestion-log-summary.py --mode llm_only
 ```
+
+`--mode llm_only` or `--mode rules` counts only the events of one mode (see "Experiment: LLM
+finds all errors"), so that the two modes can be compared.
 
 It prints a table with the number of suggestions per source (each Harper rule, the AI check,
 and the hidden AI fixes) that were shown, applied, ignored, fixed differently, applied

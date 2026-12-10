@@ -82,6 +82,28 @@ class SummaryTest(unittest.TestCase):
 
         self.assertIn("Fix all: 2 clicks (preview_cancelled 1, written 1), 2 previews", out)
 
+    def test_mode_counts_only_the_events_of_one_mode(self):
+        folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, folder)
+        shown = (
+            '{"time": "2026-12-10T10:00:00.000+01:00", %s"event": "shown", "app": "a", '
+            '"source": "llm", "rule": "LocalLlm", "sentence": "We goed.", "hidden": false}'
+        )
+        lines = [shown % "", shown % '"mode": "llm_only", ', shown % '"mode": "llm_only", ']
+        (folder / "2026-12-10.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        everything = run("--dir", str(folder)).stdout
+        llm_only = run("--dir", str(folder), "--mode", "llm_only").stdout
+        rules = run("--dir", str(folder), "--mode", "rules").stdout
+
+        self.assertIn("3 events in", everything)
+        self.assertEqual(table_row(everything, "AI check"), [3, 0, 0, 0, 0, 0, 0, 0])
+        self.assertIn("2 events in mode llm_only in", llm_only)
+        self.assertEqual(table_row(llm_only, "AI check"), [2, 0, 0, 0, 0, 0, 0, 0])
+        self.assertIn("1 events in mode rules in", rules)
+        self.assertEqual(table_row(rules, "AI check"), [1, 0, 0, 0, 0, 0, 0, 0])
+        self.assertNotEqual(run("--dir", str(folder), "--mode", "llm").returncode, 0)
+
     def test_since_limits_the_time_range(self):
         everything = run("--dir", str(SAMPLE)).stdout
         self.assertIn("31 events in", everything)
