@@ -63,6 +63,8 @@ export interface LlmSettings {
 	idleMs: number;
 	/** Save a local log of the suggestions and the user's actions. */
 	suggestionLog: boolean;
+	/** The experiment "LLM finds all errors": Harper's rules make no lints in other apps. */
+	llmOnly: boolean;
 }
 
 export interface Integration {

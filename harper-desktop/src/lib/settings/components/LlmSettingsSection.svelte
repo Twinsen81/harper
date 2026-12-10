@@ -101,6 +101,11 @@ function toggleEnabled() {
 	void save(next ? { ...next, enabled: !next.enabled } : null);
 }
 
+function toggleLlmOnly() {
+	const next = settingsFromInputs();
+	void save(next ? { ...next, llmOnly: !next.llmOnly } : null);
+}
+
 function toggleSuggestionLog() {
 	const next = settingsFromInputs();
 	void save(next ? { ...next, suggestionLog: !next.suggestionLog } : null);
@@ -145,6 +150,22 @@ async function testConnection() {
         on:click={toggleEnabled}
       >
         {#if settings?.enabled}<CheckIcon className="control-icon" />{/if}
+      </Checkbox>
+    </SettingRow>
+    <SettingRow top>
+      <strong>LLM finds all errors (experiment)</strong>
+      <p>
+        In other apps, only the language model finds errors, and a click on an underline shows
+        all its fixes. Harper's rules work again when the AI check is off or cannot be reached.
+      </p>
+      <Checkbox
+        slot="control"
+        appearance="settings"
+        checked={settings?.llmOnly ?? false}
+        disabled={isLoading || isSaving || !settings}
+        on:click={toggleLlmOnly}
+      >
+        {#if settings?.llmOnly}<CheckIcon className="control-icon" />{/if}
       </Checkbox>
     </SettingRow>
   </div>
