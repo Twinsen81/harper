@@ -15,5 +15,6 @@ mod tracker;
 mod writer;
 
 pub use event::llm_check_events;
+pub use sentence::sentence_around;
 pub use tracker::{FixAllResult, Observation, Tracker, UserAction};
 pub use writer::SuggestionLog;

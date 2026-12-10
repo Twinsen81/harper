@@ -148,8 +148,12 @@ The events (the `event` field of each line):
   logged once (until Harper restarts).
 - `applied` (`how`: `popup` or `fix_all`), `ignored`, `added_to_dictionary` (with the word) and
   `rule_disabled` (also "Turn off AI check"): the popup actions.
-- `fix_all`: one per "Fix all" click, with the edits, or the reason why nothing was written
-  (`nothing_to_fix`, `text_changed`, `cancelled`, `busy`, `write_failed`).
+- `fix_all`: "Fix all" first shows a preview of the changed sentences, and writes only after
+  "Apply". A click with edits gives `preview_shown` (with the edits), then one event for its
+  end: `written` (Apply, with the edits), `preview_cancelled` (Cancel, Escape or a click
+  outside, with the edits) or `write_failed`. A click that ends without a preview gives one
+  event with the reason: `nothing_to_fix`, `text_changed` (also when the text changes while the
+  preview is open), `cancelled` (closed while waiting for the AI check) or `busy`.
 - `fixed_differently`: you changed the underlined text by hand to a text that is not a
   suggestion (`new_text`). This is the most useful signal for a wrong suggestion.
 - `applied_manually`: you typed one of the suggestions by hand.

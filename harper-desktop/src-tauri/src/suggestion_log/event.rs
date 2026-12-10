@@ -87,16 +87,23 @@ pub enum GoneReason {
     ChangedTooMuch,
 }
 
-/// The result of one "Fix all" click.
+/// A step of one "Fix all" click. `PreviewShown` comes first when the click has edits; each
+/// other outcome ends the click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FixAllOutcome {
+    /// The popup shows the preview of the edits.
+    PreviewShown,
+    /// The user applied the preview, and the edits were written.
     Written,
     NothingToFix,
-    /// The text changed while "Fix all" waited, so nothing was written.
+    /// The text changed while "Fix all" waited or while the preview was open, so nothing was
+    /// written.
     TextChanged,
     /// The user closed the popup while "Fix all" waited.
     Cancelled,
+    /// The user closed the preview (Cancel, Escape or a click outside), so nothing was written.
+    PreviewCancelled,
     /// Another "Fix all" request was waiting, so the click was ignored.
     Busy,
     WriteFailed,
@@ -172,7 +179,7 @@ pub enum Event {
     /// The user turned off the rule (the `rule` field). For the AI check, this is "Turn off AI
     /// check".
     RuleDisabled(SuggestionInfo),
-    /// One "Fix all" click.
+    /// One step of a "Fix all" click (see [`FixAllOutcome`]).
     FixAll {
         app: String,
         outcome: FixAllOutcome,
@@ -459,6 +466,19 @@ mod tests {
         });
         assert_eq!(json["outcome"], "write_failed");
         assert_eq!(json["error"], "no access");
+
+        for (outcome, name) in [
+            (FixAllOutcome::PreviewShown, "preview_shown"),
+            (FixAllOutcome::PreviewCancelled, "preview_cancelled"),
+        ] {
+            let json = to_json(Event::FixAll {
+                app: String::new(),
+                outcome,
+                edits: Vec::new(),
+                error: None,
+            });
+            assert_eq!(json["outcome"], name);
+        }
     }
 
     #[test]

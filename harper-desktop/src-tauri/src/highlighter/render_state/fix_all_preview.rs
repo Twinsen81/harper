@@ -1,0 +1,302 @@
+//! PROTOTYPE: renders the preview card of "Fix all": the changed sentences with the changes
+//! marked, and the "Apply" and "Cancel" buttons.
+//!
+//! The card takes the place of both popup cards. It is anchored like the list card. Long
+//! previews scroll; the title and the buttons stay visible.
+
+use std::sync::Arc;
+
+use super::palette::PopupPalette;
+use super::popup_layout::popup_layout;
+use super::render_lint_card::{
+    BORDER_WIDTH, ButtonContent, CARD_HEIGHT, DIVIDER_WIDTH, card_frame, flyout_button, paint_text,
+    single_line_galley,
+};
+use crate::fix_all::PreviewPart;
+use crate::rect::Rect;
+
+const PREVIEW_WIDTH: f32 = 340.0;
+const PREVIEW_CARD_WIDTH: f32 = PREVIEW_WIDTH + 2.0 * BORDER_WIDTH;
+const PADDING: f32 = 10.0;
+const TITLE_HEIGHT: f32 = 30.0;
+const SENTENCE_GAP: f32 = 8.0;
+const BUTTON_ROW_HEIGHT: f32 = 40.0;
+const SENTENCE_FONT_SIZE: f32 = 13.0;
+/// The height of the card without the sentences: the borders, the title, the two dividers,
+/// the space above and below the sentences, and the button row.
+const FIXED_HEIGHT: f32 =
+    2.0 * BORDER_WIDTH + TITLE_HEIGHT + 2.0 * DIVIDER_WIDTH + 2.0 * PADDING + BUTTON_ROW_HEIGHT;
+
+/// A button of the preview card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewAction {
+    Apply,
+    Cancel,
+}
+
+/// The measured sentences of a preview. Measure with the painter of the window that draws the
+/// card, before the card is placed, so that the card has its real height in the first frame.
+pub struct PreviewLayout {
+    sentences: Vec<Arc<egui::Galley>>,
+}
+
+impl PreviewLayout {
+    pub fn new(painter: &egui::Painter, sentences: &[Vec<PreviewPart>]) -> Self {
+        let palette = PopupPalette::of(painter.ctx());
+        Self {
+            sentences: sentences
+                .iter()
+                .map(|parts| painter.layout_job(sentence_job(parts, palette)))
+                .collect(),
+        }
+    }
+
+    /// The height of all sentences, with the gaps between them.
+    fn sentences_height(&self) -> f32 {
+        let gaps = self.sentences.len().saturating_sub(1) as f32 * SENTENCE_GAP;
+        self.sentences
+            .iter()
+            .map(|galley| galley.size().y)
+            .sum::<f32>()
+            + gaps
+    }
+
+    /// The height of the card, at most [`CARD_HEIGHT`]. Sentences that do not fit scroll.
+    fn card_height(&self) -> f32 {
+        (FIXED_HEIGHT + self.sentences_height()).min(CARD_HEIGHT)
+    }
+}
+
+/// The text of one sentence: kept text in the text color, removed text struck through in the
+/// muted color, and inserted text on a highlight background.
+fn sentence_job(parts: &[PreviewPart], palette: &PopupPalette) -> egui::text::LayoutJob {
+    let font_id = egui::FontId::proportional(SENTENCE_FONT_SIZE);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = PREVIEW_WIDTH - 2.0 * PADDING;
+
+    for part in parts {
+        let (text, format) = match part {
+            PreviewPart::Same(text) => (
+                text,
+                egui::TextFormat::simple(font_id.clone(), palette.text),
+            ),
+            PreviewPart::Removed(text) => (
+                text,
+                egui::TextFormat {
+                    strikethrough: egui::Stroke::new(1.0_f32, palette.muted_text),
+                    ..egui::TextFormat::simple(font_id.clone(), palette.muted_text)
+                },
+            ),
+            PreviewPart::Inserted(text) => (
+                text,
+                egui::TextFormat {
+                    background: palette.inserted_background,
+                    ..egui::TextFormat::simple(font_id.clone(), palette.text)
+                },
+            ),
+        };
+        job.append(text, 0.0, format);
+    }
+    job
+}
+
+/// The bounds of the preview card for the lint at `anchor`, inside `viewport`.
+pub fn preview_rect(anchor: &Rect, viewport: egui::Rect, layout: &PreviewLayout) -> egui::Rect {
+    popup_layout(
+        anchor,
+        viewport,
+        egui::vec2(PREVIEW_CARD_WIDTH, layout.card_height()),
+        egui::Vec2::ZERO,
+        0.0,
+    )
+    .list
+}
+
+/// Renders the preview card at `rect` (see [`preview_rect`]) and returns the button the user
+/// clicked, if any, and the drawn bounds of the card.
+pub fn render_fix_all_preview(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    layout: &PreviewLayout,
+) -> (Option<PreviewAction>, egui::Rect) {
+    let response = egui::Area::new(egui::Id::new("harper-fix-all-preview"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(rect.min)
+        .constrain(false)
+        .show(ui.ctx(), |ui| {
+            ui.set_max_size(rect.size());
+            let palette = PopupPalette::of(ui.ctx());
+            card_frame(palette)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                    ui.set_width(PREVIEW_WIDTH);
+
+                    render_title(ui, palette);
+                    divider(ui, palette);
+                    render_sentences(ui, layout, rect.height() - FIXED_HEIGHT);
+                    divider(ui, palette);
+                    render_buttons(ui, palette)
+                })
+                .inner
+        });
+
+    (response.inner, response.response.rect)
+}
+
+fn render_title(ui: &mut egui::Ui, palette: &PopupPalette) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(PREVIEW_WIDTH, TITLE_HEIGHT),
+        egui::Sense::hover(),
+    );
+    let label = single_line_galley(
+        ui,
+        "Fix all: check the changes",
+        13.0,
+        PREVIEW_WIDTH - 2.0 * PADDING,
+    );
+    paint_text(
+        ui.painter(),
+        rect.left() + PADDING,
+        rect.center().y,
+        label,
+        palette.text,
+    );
+}
+
+fn divider(ui: &mut egui::Ui, palette: &PopupPalette) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(PREVIEW_WIDTH, DIVIDER_WIDTH),
+        egui::Sense::hover(),
+    );
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        egui::Stroke::new(DIVIDER_WIDTH, palette.divider),
+    );
+}
+
+/// Draws the measured sentences in a scroll area of at most `max_height` points.
+fn render_sentences(ui: &mut egui::Ui, layout: &PreviewLayout, max_height: f32) {
+    ui.add_space(PADDING);
+    egui::ScrollArea::vertical()
+        .id_salt("harper-fix-all-preview-sentences")
+        .max_height(max_height.max(0.0))
+        .show(ui, |ui| {
+            for (index, galley) in layout.sentences.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(SENTENCE_GAP);
+                }
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(PREVIEW_WIDTH, galley.size().y),
+                    egui::Sense::hover(),
+                );
+                ui.painter().galley(
+                    rect.min + egui::vec2(PADDING, 0.0),
+                    galley.clone(),
+                    PopupPalette::of(ui.ctx()).text,
+                );
+            }
+        });
+    ui.add_space(PADDING);
+}
+
+/// Draws "Apply" and "Cancel" at the right end of the button row.
+fn render_buttons(ui: &mut egui::Ui, palette: &PopupPalette) -> Option<PreviewAction> {
+    ui.allocate_ui_with_layout(
+        egui::vec2(PREVIEW_WIDTH, BUTTON_ROW_HEIGHT),
+        egui::Layout::right_to_left(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::vec2(PREVIEW_WIDTH, BUTTON_ROW_HEIGHT));
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            ui.add_space(PADDING - 6.0);
+
+            let apply = flyout_button(
+                ui,
+                ButtonContent::Text("Apply"),
+                palette.dismiss_background,
+                "Write these changes into the text field",
+            )
+            .clicked();
+            let cancel = flyout_button(
+                ui,
+                ButtonContent::Text("Cancel"),
+                palette.button_background,
+                "Close the preview without changes",
+            )
+            .clicked();
+
+            if apply {
+                Some(PreviewAction::Apply)
+            } else if cancel {
+                Some(PreviewAction::Cancel)
+            } else {
+                None
+            }
+        },
+    )
+    .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sentences(count: usize) -> Vec<Vec<PreviewPart>> {
+        (0..count)
+            .map(|_| {
+                vec![
+                    PreviewPart::Same("Yesterday I ".to_owned()),
+                    PreviewPart::Removed("goed".to_owned()),
+                    PreviewPart::Inserted("went".to_owned()),
+                    PreviewPart::Same(" home.".to_owned()),
+                ]
+            })
+            .collect()
+    }
+
+    fn layout_of(count: usize) -> PreviewLayout {
+        let context = egui::Context::default();
+        let mut layout = None;
+        let _ = context.run_ui(egui::RawInput::default(), |ui| {
+            layout = Some(PreviewLayout::new(ui.painter(), &sentences(count)));
+        });
+        layout.unwrap()
+    }
+
+    #[test]
+    fn sentence_job_marks_removed_and_inserted_text() {
+        let job = sentence_job(&sentences(1)[0], &super::super::palette::LIGHT);
+
+        assert_eq!(job.text, "Yesterday I goedwent home.");
+        let removed = &job.sections[1].format;
+        let inserted = &job.sections[2].format;
+        assert_ne!(removed.strikethrough, egui::Stroke::NONE);
+        assert_eq!(removed.color, super::super::palette::LIGHT.muted_text);
+        assert_eq!(
+            inserted.background,
+            super::super::palette::LIGHT.inserted_background
+        );
+        assert_eq!(job.sections[0].format.strikethrough, egui::Stroke::NONE);
+    }
+
+    #[test]
+    fn card_grows_with_the_sentences_up_to_the_card_height() {
+        let one = layout_of(1).card_height();
+        let two = layout_of(2).card_height();
+
+        assert!(one > FIXED_HEIGHT);
+        assert!(two > one);
+        assert_eq!(layout_of(100).card_height(), CARD_HEIGHT);
+    }
+
+    #[test]
+    fn preview_near_the_screen_bottom_opens_above_the_word() {
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1512.0, 982.0));
+        let anchor = Rect::new(300.0, 940.0, 30.0, 20.0);
+
+        let rect = preview_rect(&anchor, viewport, &layout_of(1));
+
+        assert!(rect.bottom() <= 940.0);
+        assert_eq!(rect.width(), PREVIEW_CARD_WIDTH);
+    }
+}
