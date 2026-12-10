@@ -23,7 +23,7 @@ use crate::os_broker::{ObservedText, TextObserver};
 use crate::rect::{ActionableLint, FixAllWriter, Rect};
 
 use super::LintCallback;
-use super::ax_walk::{WalkFlow, walk_ax_tree};
+use super::ax_walk::{WalkFlow, WalkScope, walk_ax_tree};
 use super::field_ids::FieldIds;
 
 /// PROTOTYPE: the observer of the linted text fields and the ids of the fields (see
@@ -158,7 +158,9 @@ pub struct RectCollector<'a> {
 }
 
 impl RectCollector<'_> {
-    /// Reads and lints one element of the walk when it is a supported text element.
+    /// Reads and lints one element of the walk when it is a supported text element. The walk
+    /// stops after the first text element that could be read: it is the focused field, or the
+    /// first field below the focused element.
     pub fn visit(&self, element: &AXUIElement) -> WalkFlow {
         if !is_supported_text_element(element) {
             return WalkFlow::Continue;
@@ -232,7 +234,7 @@ impl RectCollector<'_> {
             }
         }
 
-        WalkFlow::Continue
+        WalkFlow::Exit
     }
 }
 
@@ -362,9 +364,12 @@ pub fn element_rect_for_text_range_with_fallback(
     }
 
     let collector = StaticTextCollector::new();
-    walk_ax_tree(element, "static text fallback", |child| {
-        collector.visit(child)
-    });
+    walk_ax_tree(
+        element,
+        WalkScope::Element,
+        "static text fallback",
+        |child| collector.visit(child),
+    );
 
     let full_chars: Vec<char> = full_text.chars().collect();
     let mut cursor = 0usize;

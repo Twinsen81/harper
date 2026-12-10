@@ -9,6 +9,7 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::string::CFString;
 use std::{
     cell::Cell,
+    collections::HashSet,
     ptr,
     time::{Duration, Instant},
 };
@@ -17,7 +18,7 @@ use super::accessibility_text::{
     cf_type_to_string, element_rect_for_text_range_with_fallback, is_supported_text_element,
     probe_element_rect_for_text_range,
 };
-use super::ax_walk::{WalkFlow, walk_ax_tree};
+use super::ax_walk::{WalkFlow, WalkScope, walk_ax_tree};
 
 pub const ACCESSIBILITY_ACTIVATION_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 pub const ACCESSIBILITY_ACTIVATION_VERIFICATION_RETRY_INTERVAL: Duration =
@@ -188,13 +189,38 @@ fn set_boolean_attribute(element: &AXUIElement, name: &str, value: bool) -> Resu
     }
 }
 
-/// Walks an app accessibility tree to determine whether activation exposes usable text bounds.
-pub fn verify_accessibility_activation(app: &AXUIElement) -> AccessibilityActivationVerification {
+/// Walks the accessibility tree at `root` (the focused element, or the app when it reports no
+/// focused element) to determine whether activation exposes usable text bounds.
+pub fn verify_accessibility_activation(
+    root: &AXUIElement,
+    scope: WalkScope,
+) -> AccessibilityActivationVerification {
     let probe = AccessibilityActivationProbe::new();
 
-    walk_ax_tree(app, "activation check", |element| probe.visit(element));
+    walk_ax_tree(root, scope, "activation check", |element| {
+        probe.visit(element)
+    });
 
     probe.result()
+}
+
+/// The processes whose activation check found usable text bounds. The check does not run again
+/// for such a process when the user comes back to it, so it does not walk the tree again.
+#[derive(Debug, Default)]
+pub struct VerifiedProcesses {
+    processes: HashSet<(pid_t, String)>,
+}
+
+impl VerifiedProcesses {
+    /// Remembers that the activation of the process `pid` with `bundle_id` was verified.
+    pub fn insert(&mut self, pid: pid_t, bundle_id: &str) {
+        self.processes.insert((pid, bundle_id.to_owned()));
+    }
+
+    /// Returns whether the activation of the process `pid` with `bundle_id` was verified.
+    pub fn contains(&self, pid: pid_t, bundle_id: &str) -> bool {
+        self.processes.contains(&(pid, bundle_id.to_owned()))
+    }
 }
 
 /// Tree visitor used to verify that the activated app exposes usable text bounds.
@@ -276,5 +302,17 @@ mod tests {
             ),
             ACCESSIBILITY_ACTIVATION_SLOW_VERIFICATION_RETRY_INTERVAL
         );
+    }
+
+    #[test]
+    fn verified_processes_are_remembered_per_pid_and_bundle_id() {
+        let mut verified = VerifiedProcesses::default();
+        assert!(!verified.contains(10, "com.google.Chrome"));
+
+        verified.insert(10, "com.google.Chrome");
+
+        assert!(verified.contains(10, "com.google.Chrome"));
+        assert!(!verified.contains(11, "com.google.Chrome"));
+        assert!(!verified.contains(10, "com.tinyspeck.slackmacgap"));
     }
 }

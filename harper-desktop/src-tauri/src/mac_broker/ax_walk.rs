@@ -3,13 +3,13 @@
 //! The recursive `accessibility::TreeWalker` uses one stack frame per tree level. A very deep or
 //! cyclic Accessibility tree (for example while the display sleeps) overflowed the main thread
 //! stack. This walk keeps its own stack on the heap, does not enter an element twice, and stops at
-//! a maximum depth and a maximum number of elements.
+//! a maximum depth, a maximum number of elements and a time budget.
 
 use accessibility::attribute::AXUIElementAttributes;
 use accessibility::ui_element::AXUIElement;
 use core_foundation::base::{CFHash, TCFType};
+use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The limits of one tree walk.
@@ -19,14 +19,44 @@ pub struct WalkLimits {
     pub max_depth: usize,
     /// The maximum number of visited elements.
     pub max_elements: usize,
+    /// The walk stops when it runs longer than this. Each element costs at least two
+    /// Accessibility calls, and the app (for example a Chrome renderer) must answer each call.
+    pub time_budget: Duration,
 }
 
-/// The limits for the Accessibility walks of the Desktop app. Normal text fields are much less
-/// deep, and normal windows have much fewer elements.
-pub const AX_WALK_LIMITS: WalkLimits = WalkLimits {
+/// The limits for a walk from the application element. Normal windows have much fewer elements.
+pub const APPLICATION_WALK_LIMITS: WalkLimits = WalkLimits {
     max_depth: 256,
     max_elements: 20_000,
+    time_budget: Duration::from_millis(50),
 };
+
+/// The limits for a walk from one element: the focused element, or a text element. Normal text
+/// fields and their containers have much fewer elements.
+pub const ELEMENT_WALK_LIMITS: WalkLimits = WalkLimits {
+    max_depth: 256,
+    max_elements: 1_000,
+    time_budget: Duration::from_millis(50),
+};
+
+/// Where a walk starts. It selects the limits of the walk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalkScope {
+    /// The walk starts at the application element.
+    Application,
+    /// The walk starts at one element: the focused element, or a text element.
+    Element,
+}
+
+impl WalkScope {
+    /// The limits of a walk with this scope.
+    pub fn limits(self) -> WalkLimits {
+        match self {
+            Self::Application => APPLICATION_WALK_LIMITS,
+            Self::Element => ELEMENT_WALK_LIMITS,
+        }
+    }
+}
 
 /// What the walk does after a visit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,14 +76,18 @@ pub struct WalkReport {
     pub depth_limited: bool,
     /// The walk stopped at the maximum number of elements.
     pub element_limited: bool,
+    /// The walk stopped at the time budget.
+    pub time_limited: bool,
     /// The number of elements that were found again (a cycle or a shared child) and skipped.
     pub repeated: usize,
+    /// The time of the walk, with the time of the visits.
+    pub elapsed: Duration,
 }
 
 impl WalkReport {
     /// Returns true when a limit or a repeated element changed the walk.
     pub fn hit_limits(&self) -> bool {
-        self.depth_limited || self.element_limited || self.repeated > 0
+        self.depth_limited || self.element_limited || self.time_limited || self.repeated > 0
     }
 }
 
@@ -62,14 +96,16 @@ impl WalkReport {
 ///
 /// `children` returns the children of a node. `key` returns a hash of a node; nodes with the same
 /// key are compared with `==`, so a hash collision does not skip a node. A node that was already
-/// visited is skipped with its subtree.
+/// visited is skipped with its subtree. `clock` gives the current time for the time budget.
 pub fn walk_tree<N: PartialEq>(
     root: N,
     limits: WalkLimits,
     mut children: impl FnMut(&N) -> Vec<N>,
     key: impl Fn(&N) -> u64,
     mut visit: impl FnMut(&N) -> WalkFlow,
+    clock: impl Fn() -> Instant,
 ) -> WalkReport {
+    let started = clock();
     let mut report = WalkReport::default();
     let mut seen: HashMap<u64, Vec<N>> = HashMap::new();
     let mut stack = vec![(root, 0usize)];
@@ -83,6 +119,11 @@ pub fn walk_tree<N: PartialEq>(
 
         if report.visited >= limits.max_elements {
             report.element_limited = true;
+            break;
+        }
+
+        if clock().duration_since(started) >= limits.time_budget {
+            report.time_limited = true;
             break;
         }
 
@@ -106,26 +147,89 @@ pub fn walk_tree<N: PartialEq>(
         seen.entry(key(&node)).or_default().push(node);
     }
 
+    report.elapsed = clock().duration_since(started);
     report
 }
 
-/// Walks the Accessibility tree at `root` with [`AX_WALK_LIMITS`]. When the walk hits a limit,
-/// it writes one line to stderr (at most one line per [`LIMIT_LOG_INTERVAL`] for all walks).
-/// `site` names the walk in that line.
+/// Walks the Accessibility tree at `root` with the limits of `scope`, and adds the walk to the
+/// walk totals of the current poll (see [`take_walk_totals`]). `site` names the walk in the log.
 pub fn walk_ax_tree(
     root: &AXUIElement,
+    scope: WalkScope,
     site: &str,
     visit: impl FnMut(&AXUIElement) -> WalkFlow,
 ) -> WalkReport {
-    let report = walk_tree(root.clone(), AX_WALK_LIMITS, ax_children, ax_hash, visit);
+    let limits = scope.limits();
+    let report = walk_tree(
+        root.clone(),
+        limits,
+        ax_children,
+        ax_hash,
+        visit,
+        Instant::now,
+    );
 
-    if let Some(message) = limit_message(site, &report, AX_WALK_LIMITS)
-        && claim_limit_log(Instant::now())
-    {
-        eprintln!("{message}");
-    }
+    WALK_TOTALS.with_borrow_mut(|totals| totals.add(site, &report, limits));
 
     report
+}
+
+/// The sum of the Accessibility walks in one poll, or in one log interval.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WalkTotals {
+    /// The number of walks.
+    pub walks: usize,
+    /// The number of visited elements in all walks.
+    pub elements: usize,
+    /// The most visited elements in one walk.
+    pub max_elements: usize,
+    /// The time of all walks.
+    pub time: Duration,
+    /// The longest walk.
+    pub max_time: Duration,
+    /// The number of walks that hit a limit or skipped a repeated element.
+    pub limited: usize,
+    /// The log text of the last walk that hit a limit.
+    pub last_limit: Option<String>,
+}
+
+impl WalkTotals {
+    /// Adds one walk at `site` with `limits`.
+    pub fn add(&mut self, site: &str, report: &WalkReport, limits: WalkLimits) {
+        self.walks += 1;
+        self.elements += report.visited;
+        self.max_elements = self.max_elements.max(report.visited);
+        self.time += report.elapsed;
+        self.max_time = self.max_time.max(report.elapsed);
+        if let Some(message) = limit_message(site, report, limits) {
+            self.limited += 1;
+            self.last_limit = Some(message);
+        }
+    }
+
+    /// Adds the walks of `other`.
+    pub fn merge(&mut self, other: WalkTotals) {
+        self.walks += other.walks;
+        self.elements += other.elements;
+        self.max_elements = self.max_elements.max(other.max_elements);
+        self.time += other.time;
+        self.max_time = self.max_time.max(other.max_time);
+        self.limited += other.limited;
+        if other.last_limit.is_some() {
+            self.last_limit = other.last_limit;
+        }
+    }
+}
+
+thread_local! {
+    /// The walks since the last [`take_walk_totals`] call. All walks run on the highlighter's
+    /// main thread, inside one poll, also the walks deep inside the text reads.
+    static WALK_TOTALS: RefCell<WalkTotals> = RefCell::default();
+}
+
+/// Returns the walks of this thread since the last call, and starts a new sum.
+pub fn take_walk_totals() -> WalkTotals {
+    WALK_TOTALS.take()
 }
 
 /// The children of an Accessibility element, or none when they cannot be read.
@@ -141,51 +245,60 @@ fn ax_hash(element: &AXUIElement) -> u64 {
     unsafe { CFHash(element.as_CFTypeRef()) as u64 }
 }
 
-/// The shortest time between two log lines about walk limits. The walks run every 16 ms, so a
-/// line per walk would fill the log.
-const LIMIT_LOG_INTERVAL: Duration = Duration::from_secs(60);
-
-/// The time of the last log line about walk limits.
-static LAST_LIMIT_LOG: Mutex<Option<Instant>> = Mutex::new(None);
-
-/// Returns true and remembers `now` when a log line about walk limits is due.
-fn claim_limit_log(now: Instant) -> bool {
-    let Ok(mut last) = LAST_LIMIT_LOG.lock() else {
-        return false;
-    };
-    let due = limit_log_due(*last, now);
-    if due {
-        *last = Some(now);
-    }
-    due
-}
-
-/// Returns whether a new log line is due after the last one at `last`.
-fn limit_log_due(last: Option<Instant>, now: Instant) -> bool {
-    last.is_none_or(|last| now.duration_since(last) >= LIMIT_LOG_INTERVAL)
-}
-
 /// The log line for a walk that hit a limit, or `None` when the walk was normal.
 fn limit_message(site: &str, report: &WalkReport, limits: WalkLimits) -> Option<String> {
     report.hit_limits().then(|| {
         format!(
-            "Accessibility walk ({site}) stopped at its limits: {} elements visited, depth limit {} reached: {}, element limit {} reached: {}, repeated elements skipped: {}",
+            "Accessibility walk ({site}) stopped at its limits: {} elements visited in {:.1} ms, depth limit {} reached: {}, element limit {} reached: {}, time limit {} ms reached: {}, repeated elements skipped: {}",
             report.visited,
+            millis(report.elapsed),
             limits.max_depth,
             report.depth_limited,
             limits.max_elements,
             report.element_limited,
+            limits.time_budget.as_millis(),
+            report.time_limited,
             report.repeated,
         )
     })
+}
+
+/// A duration in milliseconds, for the log.
+pub fn millis(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1000.0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A clock that does not advance, so the time budget never stops a walk.
+    fn frozen_clock() -> impl Fn() -> Instant {
+        let start = Instant::now();
+        move || start
+    }
+
+    /// A clock that advances by `step` on each call.
+    fn stepping_clock(step: Duration) -> impl Fn() -> Instant {
+        let start = Instant::now();
+        let calls = std::cell::Cell::new(0u32);
+        move || {
+            let now = start + step * calls.get();
+            calls.set(calls.get() + 1);
+            now
+        }
+    }
+
     /// A fake tree: node `n` has the children `tree[n]`.
     fn walk_fake(tree: &[Vec<u32>], limits: WalkLimits) -> (Vec<u32>, WalkReport) {
+        walk_fake_with_clock(tree, limits, frozen_clock())
+    }
+
+    fn walk_fake_with_clock(
+        tree: &[Vec<u32>],
+        limits: WalkLimits,
+        clock: impl Fn() -> Instant,
+    ) -> (Vec<u32>, WalkReport) {
         let mut visited = Vec::new();
         let report = walk_tree(
             0u32,
@@ -196,6 +309,7 @@ mod tests {
                 visited.push(*node);
                 WalkFlow::Continue
             },
+            clock,
         );
         (visited, report)
     }
@@ -216,6 +330,7 @@ mod tests {
     const SMALL: WalkLimits = WalkLimits {
         max_depth: 10,
         max_elements: 100,
+        time_budget: Duration::from_millis(50),
     };
 
     #[test]
@@ -252,9 +367,9 @@ mod tests {
     fn deep_chain_with_default_limits_does_not_overflow() {
         let tree = chain(1_000_000);
 
-        let (visited, report) = walk_fake(&tree, AX_WALK_LIMITS);
+        let (visited, report) = walk_fake(&tree, APPLICATION_WALK_LIMITS);
 
-        assert_eq!(visited.len(), AX_WALK_LIMITS.max_depth + 1);
+        assert_eq!(visited.len(), APPLICATION_WALK_LIMITS.max_depth + 1);
         assert!(report.depth_limited);
     }
 
@@ -328,6 +443,7 @@ mod tests {
                 visited.push(*node);
                 WalkFlow::Continue
             },
+            frozen_clock(),
         );
 
         assert_eq!(visited, vec![0, 1, 2]);
@@ -352,6 +468,7 @@ mod tests {
                     WalkFlow::Continue
                 }
             },
+            frozen_clock(),
         );
 
         assert_eq!(visited, vec![0, 1, 3]);
@@ -371,15 +488,89 @@ mod tests {
     }
 
     #[test]
-    fn limit_log_is_due_once_per_interval() {
-        let start = Instant::now();
+    fn wide_tree_stops_at_the_time_budget() {
+        let tree = vec![(1..=1_000).collect::<Vec<u32>>()];
 
-        assert!(limit_log_due(None, start));
-        assert!(!limit_log_due(Some(start), start));
-        assert!(!limit_log_due(
-            Some(start),
-            start + LIMIT_LOG_INTERVAL - Duration::from_millis(1)
-        ));
-        assert!(limit_log_due(Some(start), start + LIMIT_LOG_INTERVAL));
+        // The walk reads the clock once at the start and once before each visit, so with 10 ms
+        // per call the 50 ms budget allows 4 visits.
+        let (visited, report) =
+            walk_fake_with_clock(&tree, SMALL, stepping_clock(Duration::from_millis(10)));
+
+        assert_eq!(visited, vec![0, 1, 2, 3]);
+        assert!(report.time_limited);
+        assert!(!report.element_limited);
+        assert!(report.hit_limits());
+        assert_eq!(report.elapsed, Duration::from_millis(60));
+    }
+
+    #[test]
+    fn fast_walk_is_not_time_limited() {
+        let tree = vec![(1..=9).collect::<Vec<u32>>()];
+
+        let (visited, report) =
+            walk_fake_with_clock(&tree, SMALL, stepping_clock(Duration::from_millis(1)));
+
+        assert_eq!(visited.len(), 10);
+        assert!(!report.hit_limits());
+        assert_eq!(report.elapsed, Duration::from_millis(11));
+    }
+
+    #[test]
+    fn element_walk_limits_are_much_lower_than_application_walk_limits() {
+        assert_eq!(WalkScope::Application.limits(), APPLICATION_WALK_LIMITS);
+        assert_eq!(WalkScope::Element.limits(), ELEMENT_WALK_LIMITS);
+        const {
+            assert!(ELEMENT_WALK_LIMITS.max_elements * 10 <= APPLICATION_WALK_LIMITS.max_elements);
+        }
+        for limits in [ELEMENT_WALK_LIMITS, APPLICATION_WALK_LIMITS] {
+            assert!(limits.time_budget >= Duration::from_millis(20));
+            assert!(limits.time_budget <= Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn time_limit_is_in_the_limit_message() {
+        let tree = vec![(1..=1_000).collect::<Vec<u32>>()];
+        let (_, report) =
+            walk_fake_with_clock(&tree, SMALL, stepping_clock(Duration::from_millis(10)));
+
+        let message = limit_message("test", &report, SMALL).expect("a log line");
+
+        assert!(message.contains("4 elements visited in 60.0 ms"));
+        assert!(message.contains("time limit 50 ms reached: true"));
+    }
+
+    #[test]
+    fn walk_totals_add_and_merge_walks() {
+        let (_, normal) = walk_fake(&[vec![1, 2], vec![], vec![]], SMALL);
+        let (_, cyclic) = walk_fake(&[vec![1], vec![0]], SMALL);
+        let mut first = WalkTotals::default();
+        first.add("normal", &normal, SMALL);
+        let mut second = WalkTotals::default();
+        second.add("cyclic", &cyclic, SMALL);
+
+        first.merge(second);
+
+        assert_eq!(first.walks, 2);
+        assert_eq!(first.elements, 5);
+        assert_eq!(first.max_elements, 3);
+        assert_eq!(first.limited, 1);
+        assert!(
+            first
+                .last_limit
+                .as_deref()
+                .is_some_and(|line| line.starts_with("Accessibility walk (cyclic)"))
+        );
+    }
+
+    #[test]
+    fn walk_totals_are_taken_once() {
+        take_walk_totals();
+        WALK_TOTALS.with_borrow_mut(|totals| {
+            totals.add("test", &WalkReport::default(), SMALL);
+        });
+
+        assert_eq!(take_walk_totals().walks, 1);
+        assert_eq!(take_walk_totals(), WalkTotals::default());
     }
 }
