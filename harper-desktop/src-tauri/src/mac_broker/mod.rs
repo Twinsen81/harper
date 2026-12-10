@@ -61,7 +61,7 @@ use self::accessibility_text::{RectCollector, TextObservation, is_supported_text
 use self::ax_cost::{AxCostLog, PollCost};
 use self::core_foundation_utilities::ax_element_attribute;
 use self::field_ids::FieldIds;
-use self::focus_read::{FocusRead, IdleFocus, focus_read, is_web_browser, skip_read};
+use self::focus_read::{FocusRead, IdleFocus, app_kind, focus_read, reads_less_often, skip_read};
 use self::focused_target::FocusedTarget;
 use self::screenshot::ScreenshotPoll;
 use self::shown_target::ShownTarget;
@@ -89,8 +89,8 @@ pub struct MacBroker {
     accessibility_activation: Option<AccessibilityActivationState>,
     /// The processes whose activation check succeeded, so it does not run again for them.
     verified_processes: VerifiedProcesses,
-    /// The last read of a web browser without an editable focused element. While it is recent,
-    /// the polls of that browser skip the Accessibility read.
+    /// The last read of an app that had no text to check (see [`focus_read::reads_less_often`]).
+    /// While it is recent, the polls of that app skip the Accessibility read.
     idle_focus: Option<IdleFocus>,
     /// The cost of the Accessibility reads per app, for the log.
     ax_cost: AxCostLog,
@@ -371,8 +371,9 @@ impl MacBroker {
             }
         };
 
-        // A web browser without an editable focused element has nothing to check. Its result
-        // stays the same until the interval is over or another app has the focus.
+        // An app that had no text to check at the last read (a web browser without an editable
+        // focused element, or an Electron editor without a text element) has an empty result
+        // until the interval is over or another app has the focus.
         if skip_read(self.idle_focus, focused_pid, started) {
             if let Ok(Some(app)) = bundle_identifier_for_pid(focused_pid) {
                 self.record_poll_cost(&app, started, true);
@@ -433,9 +434,10 @@ impl MacBroker {
             return Some(Vec::new());
         }
 
+        let kind = app_kind(bundle_id);
         let root = target.traversal_root(focused_pid == std::process::id() as pid_t);
         let read = root.as_ref().map(|root| {
-            focus_read(is_web_browser(bundle_id), target.element.is_none(), || {
+            focus_read(kind, target.element.is_none(), || {
                 is_supported_text_element(root)
             })
         });
@@ -446,10 +448,7 @@ impl MacBroker {
 
         match (root, read) {
             (_, Some(FocusRead::Skip)) => {
-                self.idle_focus = Some(IdleFocus {
-                    pid: focused_pid,
-                    read_at: Instant::now(),
-                });
+                self.read_less_often(focused_pid);
                 Some(Vec::new())
             }
             _ if !activated => None,
@@ -466,10 +465,24 @@ impl MacBroker {
                     collector.visit(element)
                 });
 
-                collector.unwrap_rects()
+                let saw_text_element = collector.saw_text_element();
+                let boxes = collector.unwrap_rects();
+                if reads_less_often(kind, FocusRead::Walk(scope), saw_text_element) {
+                    self.read_less_often(focused_pid);
+                }
+                boxes
             }
             _ => Some(Vec::new()),
         }
+    }
+
+    /// Skips the Accessibility reads of the app with the focused window `focused_pid` for a
+    /// while, because this read found no text to check.
+    fn read_less_often(&mut self, focused_pid: pid_t) {
+        self.idle_focus = Some(IdleFocus {
+            pid: focused_pid,
+            read_at: Instant::now(),
+        });
     }
 
     /// Adds the poll that started at `started` to the cost log of `app`, with the walks in it,

@@ -4,16 +4,20 @@
 //! renderer. A walk over a whole web page on every poll makes heavy pages load slower. A web page
 //! has text to check only when an editable text element has the focus, so the broker reads a
 //! browser only then, and checks a browser without such a focus less often.
+//!
+//! Electron editors (Slack, Discord, Conductor, Linear) answer from Chromium too. Their focused
+//! element is not always the text element itself, so the broker still walks from it. When the
+//! walk finds no text element, the broker reads such an app less often too.
 
 use accessibility_sys::pid_t;
 use std::time::{Duration, Instant};
 
 use super::ax_walk::WalkScope;
 
-/// How often the broker reads a web browser whose focused element is not editable text. A
-/// switch to another app is seen on the next poll; a focus change inside the browser is seen
-/// after this interval at the latest.
-pub const IDLE_BROWSER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// How often the broker reads an app that had no text to check (see [`reads_less_often`]). A
+/// switch to another app is seen on the next poll; a focus change inside the app is seen after
+/// this interval at the latest.
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// What the broker reads from the focused app in one poll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,17 +29,28 @@ pub enum FocusRead {
     Walk(WalkScope),
 }
 
+/// The kinds of apps that the broker reads differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppKind {
+    /// A web browser: its windows are mostly web pages.
+    WebBrowser,
+    /// An Electron app with an editor that the user uses daily.
+    ElectronEditor,
+    /// Any other app.
+    Other,
+}
+
 /// Decides what to read from the traversal root of the focused app.
 ///
 /// `root_is_application` is true when the app did not report a focused element and the root is
 /// the application element. `root_is_text` reads the role of the root; it is called only for web
 /// browsers, because other apps walk from the root in both cases.
 pub fn focus_read(
-    browser: bool,
+    kind: AppKind,
     root_is_application: bool,
     root_is_text: impl FnOnce() -> bool,
 ) -> FocusRead {
-    if browser && (root_is_application || !root_is_text()) {
+    if kind == AppKind::WebBrowser && (root_is_application || !root_is_text()) {
         FocusRead::Skip
     } else if root_is_application {
         FocusRead::Walk(WalkScope::Application)
@@ -60,15 +75,46 @@ const WEB_BROWSER_BUNDLE_ID_PREFIXES: &[&str] = &[
     "org.mozilla.nightly",
 ];
 
-/// Returns whether the app with `bundle_id` is a web browser. Apps that only embed a browser
-/// engine (Slack, Linear, Conductor) are not web browsers: their windows are mostly the editor.
-pub fn is_web_browser(bundle_id: &str) -> bool {
-    WEB_BROWSER_BUNDLE_ID_PREFIXES
+/// The bundle ids of the Electron editors that are read less often while they have no text to
+/// check.
+const ELECTRON_EDITOR_BUNDLE_IDS: &[&str] = &[
+    "com.tinyspeck.slackmacgap",
+    "com.hnc.Discord",
+    "com.hnc.DiscordPTB",
+    "com.hnc.DiscordCanary",
+    "com.conductor.app",
+    "com.linear",
+];
+
+/// The kind of the app with `bundle_id`. Apps that only embed a browser engine (Slack, Linear,
+/// Conductor) are not web browsers: their windows are mostly the editor.
+pub fn app_kind(bundle_id: &str) -> AppKind {
+    if WEB_BROWSER_BUNDLE_ID_PREFIXES
         .iter()
         .any(|prefix| bundle_id.starts_with(prefix))
+    {
+        AppKind::WebBrowser
+    } else if ELECTRON_EDITOR_BUNDLE_IDS.contains(&bundle_id) {
+        AppKind::ElectronEditor
+    } else {
+        AppKind::Other
+    }
 }
 
-/// The last read of a web browser whose focused element was not editable text.
+/// Returns whether the next polls of the app can skip the Accessibility read for a while after a
+/// read with `read`. `saw_text_element` is true when the walk visited a supported text element.
+///
+/// A web browser without an editable focused element is not walked at all. An Electron editor is
+/// walked, and is read less often when the walk found no text element. Other apps are read on
+/// every poll.
+pub fn reads_less_often(kind: AppKind, read: FocusRead, saw_text_element: bool) -> bool {
+    match read {
+        FocusRead::Skip => true,
+        FocusRead::Walk(_) => kind == AppKind::ElectronEditor && !saw_text_element,
+    }
+}
+
+/// The last read of an app that had no text to check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IdleFocus {
     /// The pid of the focused window at that read.
@@ -78,11 +124,11 @@ pub struct IdleFocus {
 }
 
 /// Returns whether a poll can skip the Accessibility read and return the result of the `idle`
-/// read again: the same app has the focus, and the last read is less than
-/// [`IDLE_BROWSER_POLL_INTERVAL`] old.
+/// read again (an empty list): the same app has the focus, and the last read is less than
+/// [`IDLE_POLL_INTERVAL`] old.
 pub fn skip_read(idle: Option<IdleFocus>, focused_pid: pid_t, now: Instant) -> bool {
     idle.is_some_and(|idle| {
-        idle.pid == focused_pid && now.duration_since(idle.read_at) < IDLE_BROWSER_POLL_INTERVAL
+        idle.pid == focused_pid && now.duration_since(idle.read_at) < IDLE_POLL_INTERVAL
     })
 }
 
@@ -100,25 +146,31 @@ mod tests {
     #[test]
     fn browser_with_text_focus_reads_only_the_focused_element() {
         assert_eq!(
-            focus_read(true, false, || true),
+            focus_read(AppKind::WebBrowser, false, || true),
             FocusRead::Walk(WalkScope::Element)
         );
     }
 
     #[test]
     fn browser_with_other_focus_reads_nothing() {
-        assert_eq!(focus_read(true, false, || false), FocusRead::Skip);
+        assert_eq!(
+            focus_read(AppKind::WebBrowser, false, || false),
+            FocusRead::Skip
+        );
     }
 
     #[test]
     fn browser_without_focused_element_does_not_walk_the_app() {
-        assert_eq!(focus_read(true, true, not_called), FocusRead::Skip);
+        assert_eq!(
+            focus_read(AppKind::WebBrowser, true, not_called),
+            FocusRead::Skip
+        );
     }
 
     #[test]
     fn other_apps_walk_from_the_focused_element_without_a_role_read() {
         assert_eq!(
-            focus_read(false, false, not_called),
+            focus_read(AppKind::Other, false, not_called),
             FocusRead::Walk(WalkScope::Element)
         );
     }
@@ -126,9 +178,64 @@ mod tests {
     #[test]
     fn other_apps_without_focused_element_walk_the_app() {
         assert_eq!(
-            focus_read(false, true, not_called),
+            focus_read(AppKind::Other, true, not_called),
             FocusRead::Walk(WalkScope::Application)
         );
+    }
+
+    #[test]
+    fn electron_editors_walk_like_other_apps() {
+        assert_eq!(
+            focus_read(AppKind::ElectronEditor, false, not_called),
+            FocusRead::Walk(WalkScope::Element)
+        );
+        assert_eq!(
+            focus_read(AppKind::ElectronEditor, true, not_called),
+            FocusRead::Walk(WalkScope::Application)
+        );
+    }
+
+    #[test]
+    fn browser_without_text_focus_is_read_less_often() {
+        assert!(reads_less_often(
+            AppKind::WebBrowser,
+            FocusRead::Skip,
+            false
+        ));
+    }
+
+    #[test]
+    fn electron_editor_without_text_element_is_read_less_often() {
+        let walk = FocusRead::Walk(WalkScope::Element);
+
+        assert!(reads_less_often(AppKind::ElectronEditor, walk, false));
+        assert!(!reads_less_often(AppKind::ElectronEditor, walk, true));
+    }
+
+    #[test]
+    fn browser_with_text_focus_and_other_apps_are_read_on_every_poll() {
+        let walk = FocusRead::Walk(WalkScope::Element);
+
+        assert!(!reads_less_often(AppKind::WebBrowser, walk, true));
+        assert!(!reads_less_often(AppKind::Other, walk, false));
+        assert!(!reads_less_often(
+            AppKind::Other,
+            FocusRead::Walk(WalkScope::Application),
+            false
+        ));
+    }
+
+    #[test]
+    fn electron_editors_are_known_by_bundle_id() {
+        for app in [
+            "com.tinyspeck.slackmacgap",
+            "com.hnc.Discord",
+            "com.conductor.app",
+            "com.linear",
+        ] {
+            assert_eq!(app_kind(app), AppKind::ElectronEditor, "{app}");
+        }
+        assert_eq!(app_kind("com.linearity.curve"), AppKind::Other);
     }
 
     #[test]
@@ -146,12 +253,12 @@ mod tests {
             "org.mozilla.firefox",
             "org.mozilla.firefoxdeveloperedition",
         ] {
-            assert!(is_web_browser(browser), "{browser}");
+            assert_eq!(app_kind(browser), AppKind::WebBrowser, "{browser}");
         }
     }
 
     #[test]
-    fn editor_apps_are_not_web_browsers() {
+    fn other_apps_are_not_web_browsers() {
         for app in [
             "com.tinyspeck.slackmacgap",
             "com.linear",
@@ -162,7 +269,7 @@ mod tests {
             "com.anthropic.claudefordesktop",
             "",
         ] {
-            assert!(!is_web_browser(app), "{app}");
+            assert_ne!(app_kind(app), AppKind::WebBrowser, "{app}");
         }
     }
 
@@ -178,13 +285,9 @@ mod tests {
         assert!(skip_read(
             idle,
             CHROME_PID,
-            start + IDLE_BROWSER_POLL_INTERVAL - Duration::from_millis(1)
+            start + IDLE_POLL_INTERVAL - Duration::from_millis(1)
         ));
-        assert!(!skip_read(
-            idle,
-            CHROME_PID,
-            start + IDLE_BROWSER_POLL_INTERVAL
-        ));
+        assert!(!skip_read(idle, CHROME_PID, start + IDLE_POLL_INTERVAL));
     }
 
     #[test]
