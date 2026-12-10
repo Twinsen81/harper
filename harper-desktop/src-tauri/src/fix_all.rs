@@ -14,11 +14,16 @@
 //! a line. An edit never contains a line break: the keyboard write path types the replacement,
 //! and a typed line break can send the message in a chat app.
 //!
+//! Before anything is written, the popup shows a preview of the edits (see [`preview`]): each
+//! changed sentence in full, with the removed and the inserted text marked.
+//!
 //! The functions here do not use the UI or the Accessibility API.
 
 use harper_core::Span;
 use harper_core::linting::{Lint, Suggestion};
 use harper_llm::LLM_ORIGIN_TAG;
+
+use crate::suggestion_log::sentence_around;
 
 /// A lint that the overlay shows in the text field, with the name of its rule.
 #[derive(Debug, Clone, PartialEq)]
@@ -186,6 +191,132 @@ pub fn apply_edit(text: &str, edit: &TextEdit) -> String {
         .chain(edit.text.chars())
         .chain(chars[edit.span.end..].iter().copied())
         .collect()
+}
+
+/// One part of a sentence in the "Fix all" preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreviewPart {
+    /// Text that the edits keep.
+    Same(String),
+    /// Text that the edits remove.
+    Removed(String),
+    /// Text that the edits insert.
+    Inserted(String),
+}
+
+/// The changed sentences of `text` with the changes of `edits` marked, in text order.
+///
+/// `edits` are the line edits of [`line_edits`]: the preview uses their single fixes, which
+/// give the same text as the combined edits. A sentence is shown in full (see
+/// [`sentence_around`]); sentences without a change are not shown. Fixes whose sentences overlap
+/// share one entry. Removed and inserted text is reduced to the words that change: a fix that
+/// replaces "However" with "However," shows only the inserted comma.
+pub fn preview(text: &str, edits: &[LineEdit]) -> Vec<Vec<PreviewPart>> {
+    let chars: Vec<char> = text.chars().collect();
+    // The fixes are sorted and do not overlap. A fix that breaks this is left out, so that the
+    // preview never panics.
+    let fixes = edits.iter().flat_map(|edit| &edit.parts).fold(
+        Vec::new(),
+        |mut fixes: Vec<&TextEdit>, fix| {
+            let in_order = fixes
+                .last()
+                .is_none_or(|last| last.span.end <= fix.span.start);
+            if in_order && fix.span.start <= fix.span.end && fix.span.end <= chars.len() {
+                fixes.push(fix);
+            }
+            fixes
+        },
+    );
+
+    let sentences = fixes.into_iter().fold(
+        Vec::new(),
+        |mut sentences: Vec<(Span<char>, Vec<&TextEdit>)>, fix| {
+            let sentence = sentence_around(&chars, fix.span);
+            match sentences.last_mut() {
+                Some((span, fixes)) if sentence.start < span.end || sentence == *span => {
+                    span.end = span.end.max(sentence.end);
+                    fixes.push(fix);
+                }
+                _ => sentences.push((sentence, vec![fix])),
+            }
+            sentences
+        },
+    );
+
+    sentences
+        .into_iter()
+        .map(|(span, fixes)| {
+            let (mut parts, cursor) =
+                fixes
+                    .into_iter()
+                    .fold((Vec::new(), span.start), |(mut parts, cursor), fix| {
+                        let same = chars[cursor..fix.span.start].iter().collect();
+                        push_part(&mut parts, PreviewPart::Same(same));
+                        for part in changed_parts(&chars[fix.span.start..fix.span.end], &fix.text) {
+                            push_part(&mut parts, part);
+                        }
+                        (parts, fix.span.end)
+                    });
+            push_part(
+                &mut parts,
+                PreviewPart::Same(chars[cursor..span.end].iter().collect()),
+            );
+            parts
+        })
+        .collect()
+}
+
+/// The parts of one fix that replaces `old` with `new`: the words at the start and at the end
+/// that both texts have stay [`PreviewPart::Same`].
+fn changed_parts(old: &[char], new: &str) -> [PreviewPart; 4] {
+    let new: Vec<char> = new.chars().collect();
+    let start = common_word_start(old, &new);
+    let reversed = |chars: &[char]| chars[start..].iter().rev().copied().collect::<Vec<char>>();
+    let end = common_word_start(&reversed(old), &reversed(&new));
+    let text = |chars: &[char]| chars.iter().collect::<String>();
+
+    [
+        PreviewPart::Same(text(&old[..start])),
+        PreviewPart::Removed(text(&old[start..old.len() - end])),
+        PreviewPart::Inserted(text(&new[start..new.len() - end])),
+        PreviewPart::Same(text(&old[old.len() - end..])),
+    ]
+}
+
+/// The length of the longest common start of `a` and `b` that ends between two words in both,
+/// so that a changed word is shown whole.
+fn common_word_start(a: &[char], b: &[char]) -> usize {
+    let common = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+
+    (0..=common)
+        .rev()
+        .find(|&len| is_word_boundary(a, len) && is_word_boundary(b, len))
+        .unwrap_or(0)
+}
+
+/// Whether the position `index` of `chars` is not inside a word.
+fn is_word_boundary(chars: &[char], index: usize) -> bool {
+    index == 0
+        || index == chars.len()
+        || !(chars[index - 1].is_alphanumeric() && chars[index].is_alphanumeric())
+}
+
+/// Adds `part` to `parts`. An empty part is dropped, and a part of the same kind as the last
+/// part is joined to it.
+fn push_part(parts: &mut Vec<PreviewPart>, part: PreviewPart) {
+    let text = match &part {
+        PreviewPart::Same(text) | PreviewPart::Removed(text) | PreviewPart::Inserted(text) => text,
+    };
+    if text.is_empty() {
+        return;
+    }
+
+    match (parts.last_mut(), part) {
+        (Some(PreviewPart::Same(last)), PreviewPart::Same(text))
+        | (Some(PreviewPart::Removed(last)), PreviewPart::Removed(text))
+        | (Some(PreviewPart::Inserted(last)), PreviewPart::Inserted(text)) => last.push_str(&text),
+        (_, part) => parts.push(part),
+    }
 }
 
 /// A possible fix and its rank: lower ranks win when two fixes overlap.
@@ -820,6 +951,269 @@ mod tests {
         assert_eq!(
             choose_fixes(TEXT, &[], &LlmState::Unavailable),
             Choice::Ready(Vec::new())
+        );
+    }
+
+    fn same(text: &str) -> PreviewPart {
+        PreviewPart::Same(text.to_owned())
+    }
+
+    fn removed(text: &str) -> PreviewPart {
+        PreviewPart::Removed(text.to_owned())
+    }
+
+    fn inserted(text: &str) -> PreviewPart {
+        PreviewPart::Inserted(text.to_owned())
+    }
+
+    fn edit(span: Span<char>, text: &str) -> TextEdit {
+        TextEdit {
+            span,
+            text: text.to_owned(),
+        }
+    }
+
+    /// The preview of `fixes` (sorted, without overlaps) in `text`.
+    fn preview_of(text: &str, fixes: &[TextEdit]) -> Vec<Vec<PreviewPart>> {
+        preview(text, &line_edits(text, fixes))
+    }
+
+    /// The sentence as the preview shows it after the edits.
+    fn after(parts: &[PreviewPart]) -> String {
+        parts
+            .iter()
+            .filter_map(|part| match part {
+                PreviewPart::Same(text) | PreviewPart::Inserted(text) => Some(text.as_str()),
+                PreviewPart::Removed(_) => None,
+            })
+            .collect()
+    }
+
+    /// The sentence as the preview shows it before the edits.
+    fn before(parts: &[PreviewPart]) -> String {
+        parts
+            .iter()
+            .filter_map(|part| match part {
+                PreviewPart::Same(text) | PreviewPart::Removed(text) => Some(text.as_str()),
+                PreviewPart::Inserted(_) => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn preview_marks_a_replaced_word() {
+        let text = "Hi there. Yesterday I goed home. Bye.";
+
+        assert_eq!(
+            preview_of(text, &[edit(span_of(text, "goed", 0), "went")]),
+            [vec![
+                same("Yesterday I "),
+                removed("goed"),
+                inserted("went"),
+                same(" home."),
+            ]]
+        );
+    }
+
+    #[test]
+    fn preview_marks_an_insertion() {
+        let text = "However we left early.";
+        let however = span_of(text, "However", 0);
+        let insert_after = suggestion_edit(however, &Suggestion::InsertAfter(vec![',']));
+
+        assert_eq!(
+            preview_of(text, &[insert_after]),
+            [vec![
+                same("However"),
+                inserted(","),
+                same(" we left early.")
+            ]]
+        );
+    }
+
+    #[test]
+    fn preview_marks_a_deletion() {
+        let text = "We saw the the cat.";
+
+        assert_eq!(
+            preview_of(text, &[edit(span_of(text, "the ", 1), "")]),
+            [vec![same("We saw the "), removed("the "), same("cat.")]]
+        );
+    }
+
+    #[test]
+    fn preview_shows_only_the_changed_words_of_a_wider_fix() {
+        // The LLM anchors an inserted comma to the word before it.
+        let text = "However we left. I goed home.";
+        let fixes = [
+            edit(span_of(text, "However", 0), "However,"),
+            edit(span_of(text, "I goed", 0), "I went"),
+        ];
+
+        assert_eq!(
+            preview_of(text, &fixes),
+            [
+                vec![same("However"), inserted(","), same(" we left.")],
+                vec![
+                    same("I "),
+                    removed("goed"),
+                    inserted("went"),
+                    same(" home.")
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_shows_a_changed_word_whole() {
+        let text = "We went to the stor.";
+
+        assert_eq!(
+            preview_of(text, &[edit(span_of(text, "stor", 0), "store")]),
+            [vec![
+                same("We went to the "),
+                removed("stor"),
+                inserted("store"),
+                same("."),
+            ]]
+        );
+    }
+
+    #[test]
+    fn preview_shows_two_fixes_of_one_sentence_in_one_entry() {
+        let text = "Yesterday I goed to the stor. It was closed.";
+        let fixes = [
+            edit(span_of(text, "goed", 0), "went"),
+            edit(span_of(text, "stor", 0), "store"),
+        ];
+
+        assert_eq!(
+            preview_of(text, &fixes),
+            [vec![
+                same("Yesterday I "),
+                removed("goed"),
+                inserted("went"),
+                same(" to the "),
+                removed("stor"),
+                inserted("store"),
+                same("."),
+            ]]
+        );
+    }
+
+    #[test]
+    fn preview_shows_fixes_on_two_lines_as_two_sentences() {
+        let text = "Hello,\nwe goed home\nand buyed bread\nBye";
+        let fixes = [
+            edit(span_of(text, "goed", 0), "went"),
+            edit(span_of(text, "buyed", 0), "bought"),
+        ];
+
+        let sentences = preview_of(text, &fixes);
+
+        assert_eq!(
+            sentences,
+            [
+                vec![
+                    same("we "),
+                    removed("goed"),
+                    inserted("went"),
+                    same(" home")
+                ],
+                vec![
+                    same("and "),
+                    removed("buyed"),
+                    inserted("bought"),
+                    same(" bread")
+                ],
+            ]
+        );
+    }
+
+    #[test]
+    fn preview_leaves_out_sentences_without_a_change() {
+        let text = "One is fine. Two has teh error. Three is fine.";
+
+        let sentences = preview_of(text, &[edit(span_of(text, "teh", 0), "the")]);
+
+        assert_eq!(sentences.len(), 1);
+        assert_eq!(before(&sentences[0]), "Two has teh error.");
+        assert_eq!(after(&sentences[0]), "Two has the error.");
+    }
+
+    #[test]
+    fn preview_joins_sentences_that_one_fix_spans() {
+        let text = "We left. then we came back. Bye.";
+        let fixes = [edit(Span::new(7, 13), ", then")];
+
+        let sentences = preview_of(text, &fixes);
+
+        assert_eq!(sentences.len(), 1);
+        assert_eq!(before(&sentences[0]), "We left. then we came back.");
+        assert_eq!(after(&sentences[0]), "We left, then we came back.");
+    }
+
+    #[test]
+    fn preview_gives_the_text_that_the_written_edits_give() {
+        let text = "a goed b. c d.\nWe saw the the cat and buyed aples\n\u{1F600} However we stor";
+        let fixes = ready(choose_fixes(
+            text,
+            &[
+                harper(span_of(text, "goed", 0), vec![replace("went")]),
+                harper(span_of(text, "the ", 1), vec![Suggestion::Remove]),
+                harper(span_of(text, "buyed", 0), vec![replace("bought")]),
+                harper(span_of(text, "aples", 0), vec![replace("apples")]),
+                harper(
+                    span_of(text, "However", 0),
+                    vec![Suggestion::InsertAfter(vec![','])],
+                ),
+                harper(span_of(text, "stor", 0), vec![replace("store")]),
+            ],
+            &LlmState::Unavailable,
+        ));
+        let edits = line_edits(text, &fixes);
+        let combined: Vec<TextEdit> = edits.iter().map(|edit| edit.combined.clone()).collect();
+        let written = apply_all(text, &combined);
+
+        // Each shown sentence, with its changes applied, is in the written text in its place.
+        let sentences = preview(text, &edits);
+        let shown = sentences.iter().fold(text.to_owned(), |shown, sentence| {
+            shown.replacen(&before(sentence), &after(sentence), 1)
+        });
+
+        assert_eq!(sentences.len(), 3);
+        assert_eq!(shown, written);
+        assert_eq!(
+            written,
+            "a went b. c d.\nWe saw the cat and bought apples\n\u{1F600} However, we store"
+        );
+    }
+
+    #[test]
+    fn preview_without_edits_is_empty() {
+        assert!(preview(TEXT, &[]).is_empty());
+    }
+
+    #[test]
+    fn preview_leaves_out_edits_outside_the_text() {
+        let text = "We goed.";
+        let fixes = vec![
+            edit(span_of(text, "goed", 0), "went"),
+            edit(Span::new(5, 40), "x"),
+        ];
+        let edits = vec![LineEdit {
+            combined: edit(Span::new(3, 40), "x"),
+            parts: fixes,
+        }];
+
+        assert_eq!(
+            preview(text, &edits),
+            [vec![
+                same("We "),
+                removed("goed"),
+                inserted("went"),
+                same(".")
+            ]]
         );
     }
 }
