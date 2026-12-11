@@ -16,6 +16,10 @@ def event(stage, data, seq=1, run="run-a"):
 
 
 class FlowSummaryTests(unittest.TestCase):
+    def test_small_sample_p95_includes_the_slow_request(self):
+        self.assertEqual(FLOW.percentile([1, 100], .95), 100)
+        self.assertEqual(FLOW.percentile([], .95), 0)
+
     def test_requests_are_correlated_with_fields_and_newer_text(self):
         events = [
             event("field_snapshot", {"app": "com.linear", "field": 1, "text_id": "old", "text": "private draft"}),

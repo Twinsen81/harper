@@ -5,6 +5,7 @@ import argparse
 from collections import Counter, defaultdict
 from datetime import date
 import json
+import math
 from pathlib import Path
 import statistics
 import sys
@@ -16,7 +17,7 @@ def percentile(values, fraction):
     ordered = sorted(values)
     if not ordered:
         return 0
-    return ordered[min(len(ordered) - 1, int((len(ordered) - 1) * fraction))]
+    return ordered[min(len(ordered) - 1, max(0, math.ceil(len(ordered) * fraction) - 1))]
 
 
 def read_events(folder, since):
