@@ -76,6 +76,13 @@ pub struct AxCostLog {
 }
 
 impl AxCostLog {
+    /// Whether a read diagnostic can be logged on this poll, without logging on every frame.
+    pub fn diagnostic_due(&self, app: &str, now: Instant) -> bool {
+        self.apps
+            .get(app)
+            .is_none_or(|(started, _)| line_due(*started, now))
+    }
+
     /// Adds a poll of `app` with the walks in it, and returns the log line when the interval of
     /// the app is over. The line sums up the polls since the previous line of that app.
     pub fn record(

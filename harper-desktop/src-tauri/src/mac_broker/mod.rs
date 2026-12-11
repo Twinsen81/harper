@@ -465,6 +465,9 @@ impl MacBroker {
                     collector.visit(element)
                 });
 
+                if self.ax_cost.diagnostic_due(bundle_id, Instant::now()) {
+                    collector.log_diagnostics(&root);
+                }
                 let saw_text_element = collector.saw_text_element();
                 let boxes = collector.unwrap_rects();
                 if reads_less_often(kind, FocusRead::Walk(scope), saw_text_element) {

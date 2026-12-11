@@ -153,6 +153,7 @@ pub struct RectCollector<'a> {
     bundle_id: Arc<str>,
     handler: Arc<dyn TextHandler>,
     expected_rect_count: Cell<usize>,
+    text_chars: Cell<usize>,
     read_failed: Cell<bool>,
     /// The walk visited a supported text element (also when its text could not be read).
     saw_text_element: Cell<bool>,
@@ -179,6 +180,7 @@ impl RectCollector<'_> {
             self.read_failed.set(true);
             return WalkFlow::Continue;
         };
+        self.text_chars.set(string.chars().count());
 
         let mut rects = self.rects.borrow_mut();
         let organized_lints = (self.lint_text.borrow_mut())(&string);
@@ -252,6 +254,7 @@ impl<'a> RectCollector<'a> {
             handler,
             rects: RefCell::new(Vec::new()),
             expected_rect_count: Cell::new(0),
+            text_chars: Cell::new(0),
             read_failed: Cell::new(false),
             saw_text_element: Cell::new(false),
             lint_text: RefCell::new(lint_text),
@@ -262,6 +265,20 @@ impl<'a> RectCollector<'a> {
     /// Returns whether the walk visited a supported text element.
     pub fn saw_text_element(&self) -> bool {
         self.saw_text_element.get()
+    }
+
+    /// Logs counts and the root's role, never the text or the suggestions.
+    pub fn log_diagnostics(&self, root: &AXUIElement) {
+        eprintln!(
+            "Accessibility text for {}: root {}, text element {}, chars {}, lints {}, rectangles {}, read failed {}",
+            self.bundle_id,
+            root.role().map(|role| role.to_string()).unwrap_or_default(),
+            self.saw_text_element.get(),
+            self.text_chars.get(),
+            self.expected_rect_count.get(),
+            self.rects.borrow().len(),
+            self.read_failed.get(),
+        );
     }
 
     pub fn unwrap_rects(self) -> Option<Vec<ActionableLint>> {
@@ -333,9 +350,8 @@ impl<'a> TextRangeBounds<'a> {
     /// The bounds of `length` chars at `start_index`, from the element itself or from the
     /// static text that contains the range.
     pub fn rect(&self, start_index: usize, length: usize) -> Option<Rect> {
-        if let Ok(Some(rect)) =
-            element_rect_for_text_range(self.element, start_index as isize, length as isize)
-        {
+        let (start, units) = utf16_text_range(&self.full_chars, start_index, length)?;
+        if let Ok(Some(rect)) = element_rect_for_text_range(self.element, start, units) {
             return Some(rect);
         }
 
@@ -344,15 +360,24 @@ impl<'a> TextRangeBounds<'a> {
             .iter()
             .filter(|(_, range)| start_index >= range.start && start_index + length <= range.end)
             .find_map(|(child, range)| {
-                element_rect_for_text_range(
-                    child,
-                    (start_index - range.start) as isize,
-                    length as isize,
-                )
-                .ok()
-                .flatten()
+                let (start, units) = utf16_text_range(
+                    &self.full_chars[range.clone()],
+                    start_index - range.start,
+                    length,
+                )?;
+                element_rect_for_text_range(child, start, units)
+                    .ok()
+                    .flatten()
             })
     }
+}
+
+/// Harper spans count characters; macOS text ranges count UTF-16 code units.
+fn utf16_text_range(chars: &[char], start: usize, length: usize) -> Option<(isize, isize)> {
+    let end = start.checked_add(length)?;
+    let text = chars.get(start..end)?;
+    let units = |chars: &[char]| chars.iter().copied().map(char::len_utf16).sum::<usize>() as isize;
+    Some((units(&chars[..start]), units(text)))
 }
 
 /// The non-empty `AXStaticText` descendants of `element`, located in `full_chars`.
@@ -430,6 +455,27 @@ mod tests {
     use crate::mac_broker::ax_walk::walk_tree_in_scope;
     use crate::rect::Rect;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn geometry_after_emoji_uses_utf16_offsets() {
+        let chars: Vec<char> = "🙂 I saw teh cat".chars().collect();
+        assert_eq!(utf16_text_range(&chars, 8, 3), Some((9, 3)));
+        assert_eq!(utf16_text_range(&chars, 0, 1), Some((0, 2)));
+    }
+
+    #[test]
+    fn static_text_geometry_uses_offsets_relative_to_the_child() {
+        let chars: Vec<char> = "First line\n🙂 teh cat".chars().collect();
+        let child = 11..chars.len();
+        assert_eq!(utf16_text_range(&chars[child], 2, 3), Some((3, 3)));
+    }
+
+    #[test]
+    fn invalid_geometry_ranges_are_rejected() {
+        let chars: Vec<char> = "hello".chars().collect();
+        assert_eq!(utf16_text_range(&chars, 4, 2), None);
+        assert_eq!(utf16_text_range(&chars, usize::MAX, 1), None);
+    }
 
     #[test]
     fn supported_text_roles_include_text_area_and_text_field() {
