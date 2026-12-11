@@ -105,15 +105,20 @@ pub fn utf16_chunks(text: &str, max_units: usize) -> Vec<String> {
 
 /// Maps Harper's character span to the UTF-16 range and text a native editor needs.
 /// Rejects stale snapshots rather than editing whatever now occupies the same offsets.
+/// Smart-quote substitutions keep both character and UTF-16 offsets unchanged.
 pub fn plan_edit(
     snapshot: &str,
     current: &str,
     span: Span<char>,
     suggestion: &Suggestion,
 ) -> Option<EditPlan> {
-    if snapshot != current || span.start > span.end || span.end > snapshot.chars().count() {
+    if !same_text_with_smart_quotes(snapshot, current)
+        || span.start > span.end
+        || span.end > current.chars().count()
+    {
         return None;
     }
+    let snapshot = current;
     let (mut start, text): (_, String) = match suggestion {
         Suggestion::InsertAfter(text) => (span.end, text.iter().collect()),
         Suggestion::Remove => (span.start, String::new()),
@@ -148,6 +153,17 @@ pub fn plan_edit(
     })
 }
 
+/// Editors can substitute smart quotes asynchronously after typed input. Accept only these
+/// one-character, one-UTF-16-unit substitutions; words, spaces and line breaks stay exact.
+pub fn same_text_with_smart_quotes(expected: &str, actual: &str) -> bool {
+    let quote = |c| match c {
+        '\u{2018}' | '\u{2019}' => '\'',
+        '\u{201c}' | '\u{201d}' => '"',
+        _ => c,
+    };
+    expected.chars().map(quote).eq(actual.chars().map(quote))
+}
+
 /// Keeps whole unchanged words outside the native replacement selection.
 fn common_word_prefix(a: &[char], b: &[char]) -> usize {
     let common = a.iter().zip(b).take_while(|(a, b)| a == b).count();
@@ -163,7 +179,7 @@ fn common_word_prefix(a: &[char], b: &[char]) -> usize {
 }
 
 /// Decides whether the editor's selection is the planned range. The selected text
-/// confirms it when it equals the original, non-empty text. An empty range, or an
+/// confirms it when it matches the original, allowing smart quotes. An empty range, or an
 /// editor without AXSelectedText, needs a prefix confirmed by AXStringForRange.
 pub fn confirm_selection(
     prefix_confirmed: bool,
@@ -173,7 +189,7 @@ pub fn confirm_selection(
     match selected {
         // Only the lengths: the message goes to the highlighter log, which must not hold the
         // user's text.
-        Some(selected) if selected != original => Err(format!(
+        Some(selected) if !same_text_with_smart_quotes(selected, original) => Err(format!(
             "selection holds other text: {} chars, expected {} chars",
             selected.chars().count(),
             original.chars().count()
@@ -240,6 +256,44 @@ mod tests {
 
     fn plan(text: &str, span: Span<char>, suggestion: &Suggestion) -> EditPlan {
         plan_edit(text, text, span, suggestion).unwrap()
+    }
+
+    #[test]
+    fn smart_quotes_keep_offsets_but_the_plan_uses_the_actual_selected_text() {
+        let snapshot = "🙂 He say 'dont'.";
+        let current = "🙂 He say ‘dont’.";
+        let plan = plan_edit(
+            snapshot,
+            current,
+            span_of(snapshot, "'dont'"),
+            &replace("don't"),
+        )
+        .unwrap();
+        assert_eq!(plan.original, "‘dont’");
+        assert_eq!(apply_utf16(current, &plan), "🙂 He say don't.");
+    }
+
+    #[test]
+    fn smart_quote_matching_never_ignores_words_spaces_or_line_breaks() {
+        assert!(same_text_with_smart_quotes(
+            "He said \"don't\".",
+            "He said “don’t”."
+        ));
+        for current in [
+            "They say don’t.",
+            "We say  don’t.",
+            "We say\ndon’t.",
+            "We say don’t.🙂",
+            "We say dont.",
+        ] {
+            assert!(
+                !same_text_with_smart_quotes("We say don't.", current),
+                "{current:?}"
+            );
+            assert!(
+                plan_edit("We say don't.", current, Span::new(3, 6), &replace("said")).is_none()
+            );
+        }
     }
 
     #[test]
@@ -388,6 +442,7 @@ mod tests {
     fn selection_with_the_original_text_is_confirmed() {
         assert_eq!(confirm_selection(false, Some("teh"), "teh"), Ok(()));
         assert_eq!(confirm_selection(true, Some("teh"), "teh"), Ok(()));
+        assert_eq!(confirm_selection(false, Some("don’t"), "don't"), Ok(()));
     }
 
     #[test]

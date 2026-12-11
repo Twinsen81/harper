@@ -268,6 +268,13 @@ Serialization and request-enqueue logging costs are recorded separately.
 `write_started` and `write_finished` record correction ranges, replacement text, costs and
 errors. A successful write means the handler returned successfully; subsequent field edits
 show what the editor actually accepted.
+For "Fix all", `write_confirmation` also records expected and observed text, readback time,
+whether they match, and smart-quote substitutions. Each correction, including the last, must
+appear in the editor before the batch succeeds. The editor gets up to two seconds per edit;
+only smart quotes can differ. The next correction uses the actual confirmed text. Words,
+spaces and line breaks must match. Selection requests retry for up to one second and must
+still confirm the selected range and text before typing. Only the changed ranges are written.
+An LLM-only preview cannot be applied while it is still checking other sentences.
 
 The performance summary prints metrics without draft or response text:
 

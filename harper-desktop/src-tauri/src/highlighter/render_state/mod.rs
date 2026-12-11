@@ -479,6 +479,13 @@ impl RenderState {
     /// PROTOTYPE: writes the edits of the "Fix all" preview into the text field and closes the
     /// popup. Nothing is written when no lint of the latest read has the text of the preview.
     fn apply_fix_all_preview(&mut self) {
+        if self
+            .fix_all_preview
+            .as_ref()
+            .is_some_and(|preview| preview.checking > 0)
+        {
+            return;
+        }
         let Some(FixAllPreview {
             source_text, edits, ..
         }) = self.fix_all_preview.take()
@@ -2098,6 +2105,45 @@ mod tests {
             assert!(writes.borrow().is_empty());
             assert!(state.fix_all_preview.is_none());
         }
+    }
+
+    #[test]
+    fn llm_only_preview_waits_for_all_sentences_then_one_click_writes_every_fix() {
+        let writes = Writes::default();
+        let updates = ready_edits(one_edit(), 1);
+        let mut state = llm_only_state(
+            vec![llm_lint(&writes, &Applied::default())],
+            true,
+            &updates,
+            &Words::default(),
+            &Reported::default(),
+        );
+        state.set_highlighted_lint(Some(0));
+        state.run_preview_action(0, PreviewAction::Apply);
+        assert!(writes.borrow().is_empty());
+        assert_eq!(state.fix_all_preview.as_ref().unwrap().checking, 1);
+
+        let all_edits = crate::fix_all::line_edits(
+            "teh word",
+            &[
+                crate::fix_all::TextEdit {
+                    span: Span::new(0, 3),
+                    text: "the".to_owned(),
+                },
+                crate::fix_all::TextEdit {
+                    span: Span::new(4, 8),
+                    text: "words".to_owned(),
+                },
+            ],
+        );
+        updates.borrow_mut().push_back(LlmOnlyEdits {
+            edits: all_edits.clone(),
+            checking: 0,
+        });
+        assert!(state.poll_fix_all());
+        state.run_preview_action(0, PreviewAction::Apply);
+        assert_eq!(*writes.borrow(), [all_edits]);
+        assert!(state.fix_all_preview.is_none());
     }
 
     #[test]

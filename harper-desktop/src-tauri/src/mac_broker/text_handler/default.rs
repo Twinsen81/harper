@@ -1,5 +1,8 @@
 use super::super::accessibility_text::cf_type_to_string;
-use super::edit::{EditPlan, WritePath, choose_write_path, confirm_selection, plan_edit};
+use super::edit::{
+    EditPlan, WritePath, choose_write_path, confirm_selection, plan_edit,
+    same_text_with_smart_quotes,
+};
 use super::selection::{
     activate_target, prefix_offset, range_has_only_text, replace_selected_text, select_range,
     selected_text, set_selection, text_input, type_text,
@@ -46,6 +49,11 @@ impl TextHandler for DefaultTextHandler {
             "Apply suggestion in pid {}: selection {selection_note}, input {input:?}, path {path_name}",
             target.pid
         );
+        // Selection retries give a slow editor time to settle. Recheck the full text before
+        // typing so that a user edit during that wait cannot make these offsets stale.
+        if !same_text_with_smart_quotes(&current, &self.read_text(target)?) {
+            return Err("the text changed while selecting the correction".into());
+        }
         match path {
             WritePath::SelectedText((_, range)) => {
                 replace_selected_text(element, &plan.text)?;

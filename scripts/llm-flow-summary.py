@@ -82,7 +82,7 @@ def summarize(events, app_filter=""):
             field_samples.append(data)
         elif stage == "field_lints" and data.get("lints") and len(data.get("rectangles", [])) < len(data["lints"]):
             missing_geometry.append(data.get("app", "unknown"))
-        elif stage in ("prepare", "interpret", "cache_lookup", "worker_lookup", "write_finished"):
+        elif stage in ("prepare", "interpret", "cache_lookup", "worker_lookup", "write_finished", "write_confirmation"):
             for name in ("duration_us", "document_us", "lookup_us"):
                 if name in data:
                     timing_samples[f"{stage}.{name}"].append(data[name] / 1000)

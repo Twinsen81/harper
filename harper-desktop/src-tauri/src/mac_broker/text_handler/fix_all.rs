@@ -4,20 +4,21 @@ use std::time::{Duration, Instant};
 
 use harper_core::linting::Suggestion;
 
+use super::edit::same_text_with_smart_quotes;
 use super::{TextHandler, TextResult, TextTarget};
 use crate::fix_all::{LineEdit, TextEdit, apply_edit};
 
 /// The longest wait for the editor to show the result of the previous edit. Chromium applies
 /// typed input asynchronously.
-const APPLY_TIMEOUT: Duration = Duration::from_millis(500);
+const APPLY_TIMEOUT: Duration = Duration::from_secs(2);
 const APPLY_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Writes `edits` (sorted by position, relative to `snapshot`) from the last to the first,
 /// each with one [`TextHandler::write_text`] call. The earlier edits keep their offsets.
 ///
-/// Each write gets the text that the previous writes give as its snapshot, so the stale check of
-/// the write path also works for the later writes. Before each write after the first, waits
-/// until the editor shows that text. Stops at the first error. When the text of the editor is not
+/// Each write gets the editor's confirmed text after the previous write as its snapshot.
+/// Waits for every write, including the last, and accepts position-preserving smart quotes.
+/// Stops at the first error. When the text of the editor is not
 /// `snapshot`, the first write fails and nothing is written.
 ///
 /// Never retype the unchanged text between corrections. It can contain formatting, links,
@@ -44,32 +45,38 @@ pub fn write_edits(
 
     steps
         .into_iter()
-        .enumerate()
-        .try_fold(snapshot.to_owned(), |expected, (index, step)| {
-            if index > 0 {
-                wait_for_text(handler, target, &expected)?;
-            }
+        .try_fold(snapshot.to_owned(), |expected, step| {
             handler.write_text(
                 target,
                 &expected,
                 step.span,
                 &Suggestion::ReplaceWith(step.text.chars().collect()),
             )?;
-            Ok(apply_edit(&expected, step))
+            wait_for_text(handler, target, &apply_edit(&expected, step))
         })
         .map(|_| ())
 }
 
-/// Waits until the editor's text is `expected`, at most [`APPLY_TIMEOUT`].
-fn wait_for_text(handler: &dyn TextHandler, target: &TextTarget, expected: &str) -> TextResult<()> {
-    let deadline = Instant::now() + APPLY_TIMEOUT;
+/// Uses the actual text for the next snapshot: Slack can turn a typed apostrophe into a
+/// smart quote. Both forms have the same character and UTF-16 offsets. Nothing else may differ.
+fn wait_for_text(
+    handler: &dyn TextHandler,
+    target: &TextTarget,
+    expected: &str,
+) -> TextResult<String> {
+    let started = Instant::now();
+    let deadline = started + APPLY_TIMEOUT;
 
     loop {
-        if handler.read_text(target)? == expected {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err("the editor did not show the previous edit in time".into());
+        let actual = handler.read_text(target)?;
+        let matches = same_text_with_smart_quotes(expected, &actual);
+        if matches || Instant::now() >= deadline {
+            handler.record_confirmation(target, expected, &actual, started.elapsed(), matches);
+            return if matches {
+                Ok(actual)
+            } else {
+                Err("the editor did not show the previous edit in time".into())
+            };
         }
         std::thread::sleep(APPLY_POLL_INTERVAL);
     }
@@ -91,6 +98,7 @@ mod tests {
         state: Mutex<FakeState>,
         lag: Option<usize>,
         only_text: bool,
+        rewrite: fn(String) -> String,
     }
 
     struct FakeState {
@@ -110,6 +118,7 @@ mod tests {
                 }),
                 lag,
                 only_text,
+                rewrite: |text| text,
             }
         }
 
@@ -153,13 +162,13 @@ mod tests {
                 return Err("unexpected suggestion".into());
             };
             let text: String = text.iter().collect();
-            let updated = apply_edit(
+            let updated = (self.rewrite)(apply_edit(
                 snapshot,
                 &TextEdit {
                     span,
                     text: text.clone(),
                 },
-            );
+            ));
 
             let mut state = self.state.lock().unwrap();
             state.writes.push((snapshot.to_owned(), span, text));
@@ -240,6 +249,73 @@ mod tests {
 
         assert_eq!(editor.text(), FIXED);
         assert_eq!(editor.writes().len(), 4);
+        assert!(
+            editor.state.lock().unwrap().pending.is_none(),
+            "the last edit must also be confirmed"
+        );
+    }
+
+    #[test]
+    fn slack_two_sentences_with_smart_quotes_are_fixed_in_one_call() {
+        let text = "We go this wy, as i tld you yusterday.\ndnt change the plan!";
+        let fixes = [
+            fix(text, "wy", "way"),
+            fix(text, "i tld", "I told"),
+            fix(text, "yusterday", "yesterday"),
+            fix(text, "dnt", "Don't"),
+        ];
+        let mut editor = FakeEditor::new(text, Some(2), true);
+        editor.rewrite = |text| text.replace('\'', "\u{2019}");
+
+        write_edits(&editor, &target(), text, &line_edits(text, &fixes)).unwrap();
+
+        assert_eq!(
+            editor.text(),
+            "We go this way, as I told you yesterday.\nDon’t change the plan!"
+        );
+        assert_eq!(editor.writes().len(), 4);
+        assert!(editor.writes()[1].0.contains("Don’t"));
+    }
+
+    #[test]
+    fn waits_beyond_half_a_second_and_confirms_the_final_edit() {
+        let text = "I tld you yusterday.";
+        let editor = FakeEditor::new(text, Some(60), true);
+        let fixes = [
+            fix(text, "tld", "told"),
+            fix(text, "yusterday", "yesterday"),
+        ];
+
+        write_edits(&editor, &target(), text, &line_edits(text, &fixes)).unwrap();
+
+        let state = editor.state.lock().unwrap();
+        assert_eq!(state.text, "I told you yesterday.");
+        assert!(state.pending.is_none());
+        assert_eq!(state.writes.len(), 2);
+    }
+
+    #[test]
+    fn a_single_edit_is_not_successful_until_it_is_visible() {
+        let text = "We goed.";
+        let editor = FakeEditor::new(text, None, true);
+        assert!(
+            write_edits(
+                &editor,
+                &target(),
+                text,
+                &line_edits(text, &[fix(text, "goed", "went")])
+            )
+            .is_err()
+        );
+        assert_eq!(editor.writes().len(), 1);
+    }
+
+    #[test]
+    fn a_word_change_outside_the_correction_stops_the_remaining_edits() {
+        let mut editor = FakeEditor::new(TEXT, Some(0), true);
+        editor.rewrite = |text| text.replace("We", "You");
+        assert!(write_edits(&editor, &target(), TEXT, &edits()).is_err());
+        assert_eq!(editor.writes().len(), 1);
     }
 
     #[test]

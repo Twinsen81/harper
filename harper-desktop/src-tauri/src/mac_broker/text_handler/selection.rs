@@ -18,7 +18,10 @@ use core_foundation::{
     string::CFString,
 };
 use harper_core::Span;
-use std::ptr;
+use std::{
+    ptr,
+    time::{Duration, Instant},
+};
 
 /// Brings the editor's app back to the front when a click on Harper's popup made
 /// the highlighter the focused process.
@@ -118,34 +121,59 @@ pub fn set_selection(element: &AXUIElement, range: CFRange) -> TextResult<()> {
     Ok(())
 }
 
-/// Sets the editor's selection and waits until the editor reports it. Chromium
-/// applies selection changes asynchronously.
+/// Sets the editor's selection and confirms its readback. Activation or a queued mouse
+/// event in Chromium can restore an old caret after the first selection request.
 pub fn select_range(element: &AXUIElement, range: CFRange) -> TextResult<()> {
-    set_selection(element, range)?;
     let selection = selected_range_attribute();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    settle_selection(
+        range,
+        || set_selection(element, range),
+        || {
+            let selected = element.attribute(&selection)?;
+            let mut actual = CFRange {
+                location: 0,
+                length: 0,
+            };
+            if !unsafe {
+                AXValueGetValue(
+                    selected.as_CFTypeRef() as AXValueRef,
+                    kAXValueTypeCFRange,
+                    (&mut actual as *mut CFRange).cast(),
+                )
+            } {
+                return Err("invalid selection readback".into());
+            }
+            Ok(actual)
+        },
+        Duration::from_secs(1),
+        Duration::from_millis(100),
+    )
+}
+
+fn settle_selection(
+    range: CFRange,
+    mut set: impl FnMut() -> TextResult<()>,
+    mut read: impl FnMut() -> TextResult<CFRange>,
+    timeout: Duration,
+    retry: Duration,
+) -> TextResult<()> {
+    set()?;
+    let deadline = Instant::now() + timeout;
+    let mut next_retry = Instant::now() + retry;
     loop {
-        let selected = element.attribute(&selection)?;
-        let mut actual = CFRange {
-            location: 0,
-            length: 0,
-        };
-        if !unsafe {
-            AXValueGetValue(
-                selected.as_CFTypeRef() as AXValueRef,
-                kAXValueTypeCFRange,
-                (&mut actual as *mut CFRange).cast(),
-            )
-        } {
-            return Err("invalid selection readback".into());
-        }
+        let actual = read()?;
         if actual == range {
             return Ok(());
         }
-        if std::time::Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(format!("selection {actual:?} did not settle to {range:?}").into());
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        if now >= next_retry {
+            set()?;
+            next_retry = Instant::now() + retry;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -221,4 +249,81 @@ pub fn text_input(element: &AXUIElement) -> TextInput {
         settable(kAXSelectedTextAttribute),
         settable("AXSelectedTextMarkerRange"),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn retries_when_chromium_restores_the_caret_after_the_first_selection() {
+        let sets = Cell::new(0);
+        let range = CFRange {
+            location: 21,
+            length: 2,
+        };
+        settle_selection(
+            range,
+            || {
+                sets.set(sets.get() + 1);
+                Ok(())
+            },
+            || {
+                Ok(if sets.get() < 2 {
+                    CFRange {
+                        location: 22,
+                        length: 0,
+                    }
+                } else {
+                    range
+                })
+            },
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(sets.get(), 2);
+    }
+
+    #[test]
+    fn refuses_a_selection_that_never_matches() {
+        let result = settle_selection(
+            CFRange {
+                location: 21,
+                length: 2,
+            },
+            || Ok(()),
+            || {
+                Ok(CFRange {
+                    location: 22,
+                    length: 0,
+                })
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert!(result.unwrap_err().to_string().contains("did not settle"));
+    }
+
+    #[test]
+    fn already_confirmed_selection_is_not_requested_again() {
+        let sets = Cell::new(0);
+        let range = CFRange {
+            location: 10,
+            length: 3,
+        };
+        settle_selection(
+            range,
+            || {
+                sets.set(sets.get() + 1);
+                Ok(())
+            },
+            || Ok(range),
+            Duration::from_secs(1),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(sets.get(), 1);
+    }
 }

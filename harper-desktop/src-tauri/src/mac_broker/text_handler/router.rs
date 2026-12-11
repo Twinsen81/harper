@@ -64,4 +64,24 @@ impl TextHandler for RoutingTextHandler {
         self.handler(&target.bundle_id)
             .has_only_text(target, snapshot, span)
     }
+
+    fn record_confirmation(
+        &self,
+        target: &TextTarget,
+        expected: &str,
+        observed: &str,
+        elapsed: std::time::Duration,
+        matched: bool,
+    ) {
+        if let Some(log) = &self.log {
+            log.trace("write_confirmation", || {
+                serde_json::json!({
+                    "app": target.bundle_id, "pid": target.pid,
+                    "expected": expected, "observed": observed, "matched": matched,
+                    "smart_quotes": matched && expected != observed,
+                    "duration_us": elapsed.as_micros(),
+                })
+            });
+        }
+    }
 }

@@ -20,6 +20,15 @@ class FlowSummaryTests(unittest.TestCase):
         self.assertEqual(FLOW.percentile([1, 100], .95), 100)
         self.assertEqual(FLOW.percentile([], .95), 0)
 
+    def test_write_confirmation_timings_do_not_expose_draft_text(self):
+        report = FLOW.summarize([event("write_confirmation", {
+            "expected": "private draft", "observed": "private reply",
+            "duration_us": 650000, "matched": True,
+        })])
+        self.assertEqual(report["stage_timings_all_apps"]["write_confirmation.duration_us"]["p50_ms"], 650)
+        self.assertNotIn("private draft", json.dumps(report))
+        self.assertNotIn("private reply", json.dumps(report))
+
     def test_resource_summary_separates_request_and_idle_windows(self):
         def sample(active, cpu, footprint, cpu_samples=1):
             return event("resource_sample", {"request_window": active, "sampling_us": 5000,

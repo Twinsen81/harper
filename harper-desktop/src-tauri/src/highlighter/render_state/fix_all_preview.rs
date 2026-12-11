@@ -121,10 +121,13 @@ impl PreviewLayout {
         self.llm_only.as_ref().map_or(0.0, LlmOnlyContent::height)
     }
 
-    /// Whether a click on the sentences applies them: a preview in the LLM-only mode can wait
-    /// for its first fix.
+    /// Applying a partial result would leave the other sentences for another click.
     fn can_apply(&self) -> bool {
-        self.llm_only.is_none() || !self.sentences.is_empty()
+        !self.sentences.is_empty()
+            && self
+                .llm_only
+                .as_ref()
+                .is_none_or(|content| content.checking.is_none())
     }
 
     /// The height of all sentences, with the gaps between them.
@@ -445,10 +448,13 @@ mod tests {
 
     #[test]
     fn llm_only_preview_without_fixes_cannot_be_applied() {
-        assert!(layout_of(0).can_apply());
+        assert!(!layout_of(0).can_apply());
         assert!(llm_only_layout_of(1, None, None, None).can_apply());
         assert!(
             !llm_only_layout_of(0, Some("Checking 1 more sentence..."), None, None).can_apply()
+        );
+        assert!(
+            !llm_only_layout_of(1, Some("Checking 1 more sentence..."), None, None).can_apply()
         );
     }
 

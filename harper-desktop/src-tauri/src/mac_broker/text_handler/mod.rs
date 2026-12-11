@@ -35,6 +35,16 @@ pub trait TextHandler: Send + Sync {
         span: Span<char>,
         suggestion: &Suggestion,
     ) -> TextResult<()>;
+    /// Records a batch edit's readback in the optional local suggestion log.
+    fn record_confirmation(
+        &self,
+        _target: &TextTarget,
+        _expected: &str,
+        _observed: &str,
+        _elapsed: std::time::Duration,
+        _matched: bool,
+    ) {
+    }
     /// PROTOTYPE: whether the editor's text ranges hold the characters of `span` in `snapshot`
     /// and nothing else (no inline image or mention). "Fix all" refuses to replace an object.
     /// Returns `true` when the editor cannot tell.
