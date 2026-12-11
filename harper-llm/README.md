@@ -16,7 +16,7 @@ See `THIRD_PARTY_NOTICES.md`.
 2. Up to 8 sentences go to the model in one request. The model returns the full corrected sentence
    for each sentence that it changed.
 3. A word-level diff finds the exact changed words.
-4. Guards reject fixes that change negation, numbers, quoted text or Markdown, or more than 35% of the words.
+4. Guards reject fixes that change negation, numbers, quoted text or Markdown, or rewrite more than 35% of the words. Case, apostrophe and small spelling corrections do not count as rewrites. Common missing-apostrophe contractions and `dnt` already count as negation, so correcting `dnt` to `don't` is allowed, but removing it is rejected.
 5. A sentence that the model flagged but returned unchanged is sent once more, alone.
 6. The outcomes are cached by sentence. Integrations read the cache on each lint run and check
    missing sentences in the background.
