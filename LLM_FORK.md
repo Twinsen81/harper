@@ -159,15 +159,15 @@ Settings > General > "Suggestion log (prototype)":
 ## Suggestion log
 
 With "Save a suggestion log (local only)" on, Harper Desktop saves each suggestion in the
-other apps (Harper's rules and the AI check) and what you did with it. The data helps to find
-wrong suggestions. Harper's editor window is not logged.
+other apps (Harper's rules and the AI check) and what you did with it. It also saves detailed
+flow diagnostics to find slow or missed checks. Harper's editor window is not logged.
 
 The log is in `~/Library/Application Support/harper-desktop/suggestion-log/`, one file per
 day (`YYYY-MM-DD.jsonl`, one JSON object per line). Harper deletes files that are older than
 30 days when it starts.
 
-**Privacy**: the log contains the text that you type, in plain text: the sentence around each
-suggestion and the text that you wrote instead. The log stays on your Mac. Harper never sends
+**Privacy**: the log contains complete text-field snapshots, edits, LLM request bodies and raw
+server replies in plain text, including replies whose fixes were rejected. The log stays on your Mac. Harper never sends
 it anywhere. To delete it, turn the setting off, then run:
 
 ```sh
@@ -175,6 +175,10 @@ rm -r "$HOME/Library/Application Support/harper-desktop/suggestion-log"
 ```
 
 The events (the `event` field of each line):
+
+- `flow`: diagnostics with a process `run`, sequence `seq`, `stage`, and `data`. Each run has
+  its own ids. `dropped_records` counts records lost when the background writer's queue was full.
+  Other suggestion events keep their existing format.
 
 - `shown`: a suggestion appears for the first time. It has the app's bundle id, the source
   (`harper` with the rule name, or `llm`), the sentence, the place of the underlined text in
@@ -237,6 +241,46 @@ and the hidden AI fixes) that were shown, applied, ignored, fixed differently, a
 manually or gone, then the AI suggestions that you fixed differently or ignored (sentence,
 suggestion, reason, what you wrote), then a summary of the AI checks and of "Fix all". Lines
 that are not valid are skipped with a warning.
+
+### Flow diagnostics
+
+The same toggle controls the detailed trace. There are no extra model requests for logging.
+Full field text is saved once, followed by exact character-based edit deltas. Unchanged
+frames do not repeat it. Read, lint and geometry costs are sampled once per second per field.
+
+`field_snapshot`, `field_edit`, `field_lints` and `field_metrics` link the app and field to a
+content `text_id`. They record text and UTF-16 lengths, lint spans, drawn rectangles, missing
+geometry and fallback static-text node counts. This helps diagnose long formatted drafts
+where text can be read but an underline cannot be placed.
+
+`worker_lookup`, `worker_scheduled` and `worker_batch_*` record document construction,
+debounce age, skipped short sentences, background waits and text-cache clears. Batch
+`job_age_us` includes earlier batches of the same job; request `queue_us` measures only the
+wait for the model request slot.
+`cache_lookup` and `cache_store` record cache hits, misses and generations.
+
+`request_queued`, `request_started` and `request_finished` share a `request_id`; a `check_id`
+joins the first pass, second pass and echo retries. They record exact request bodies and raw
+response JSON, HTTP status, token usage when supplied, byte and character counts, queue wait
+and HTTP time. `headers_us` is time until HTTP headers, not time to the first token; requests
+are not streamed. `prepare` and `interpret` record processing time, outcomes and guard reasons.
+Serialization and request-enqueue logging costs are recorded separately.
+`write_started` and `write_finished` record correction ranges, replacement text, costs and
+errors. A successful write means the handler returned successfully; subsequent field edits
+show what the editor actually accepted.
+
+The performance summary prints metrics without draft or response text:
+
+```sh
+python3 scripts/llm-flow-summary.py --since 2026-12-11
+python3 scripts/llm-flow-summary.py --app linear --since 2026-12-11
+python3 scripts/llm-flow-summary.py --json
+```
+
+App filtering applies to attributed requests and field metrics; global processing and cache
+statistics are labeled separately. Requests with no captured source field, including warm-up
+or external checks, are attributed to `unknown`. A batch whose field changed before completion
+is a candidate for investigation; unchanged sentences can still reuse its results.
 
 ## Update
 

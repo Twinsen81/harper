@@ -76,3 +76,12 @@ The `check` example sends the sentences given as arguments and prints the raw an
 ```sh
 cargo run -p harper-llm --example check -- "Ystrday we go to the office and fix the build"
 ```
+
+## Optional diagnostics
+
+Integrations can attach `diagnostics::Diagnostics` with `LlmChecker::with_diagnostics`.
+The enabled callback controls collection at runtime. The sink receives structured events
+with check and request ids, preparation and interpretation costs, queue wait and HTTP time,
+request bodies, complete server replies, usage counters and cache statistics. Nothing is
+written by this library by default. The integration owns local storage and retention.
+Never send diagnostic payloads to highlighter stdout, which is reserved for IPC.
