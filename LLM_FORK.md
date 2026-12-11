@@ -355,6 +355,14 @@ geometry; it does not reuse old screen coordinates or assume that a draft stayed
 
 ## Update
 
+Use the install script or `pnpm tauri build` for an installed app. A direct
+`cargo build --release` can leave Tauri in development mode, loading the UI from
+`http://localhost:1420`. The highlighter still runs, but Settings and the editor can be blank
+when no development server is running. The install script now runs the executable's
+`check-bundle` subcommand before installation. It verifies production mode, embedded HTML,
+and the bootstrap modules referenced by that HTML, without opening a window. A failed check
+stops installation. This verifies packaging; it does not replace a UI runtime check.
+
 ```sh
 cd harper-llm
 git pull --rebase

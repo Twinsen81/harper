@@ -49,6 +49,7 @@ use tokio::{
 
 mod app_restart;
 mod args;
+mod bundle_check;
 pub mod color;
 mod commands;
 pub mod communication;
@@ -163,6 +164,13 @@ pub fn main() {
     let args = Args::parse();
 
     match args.command {
+        Some(Command::CheckBundle) => match bundle_check::check() {
+            Ok(report) => println!("{report}"),
+            Err(error) => {
+                eprintln!("Harper bundle check failed: {error}");
+                std::process::exit(1);
+            }
+        },
         Some(Command::Highlighter { no_parent }) => run_highlighter(!no_parent),
         Some(Command::PopupDebug) => popup_debug(),
         None => run_tauri(),
@@ -251,7 +259,7 @@ pub fn run_tauri() {
 
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(bundle_check::context())
         .expect("error while building tauri application")
         .run(|_app, event| {
             #[cfg(target_os = "macos")]

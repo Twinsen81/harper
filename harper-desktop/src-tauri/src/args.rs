@@ -8,6 +8,8 @@ pub struct Args {
 
 #[derive(Subcommand)]
 pub enum Command {
+    /// Verify that this executable includes the production web UI. Opens no windows.
+    CheckBundle,
     Highlighter {
         #[arg(long)]
         no_parent: bool,

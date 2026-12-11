@@ -156,6 +156,7 @@ step "Building Harper Desktop (takes 10-20 minutes the first time)"
 )
 app="$repo/harper-desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/Harper.app"
 [[ -d "$app" ]] || fail "The build finished, but $app does not exist."
+"$app/Contents/MacOS/harper-desktop" check-bundle >/dev/null || fail "The app has no usable production web UI. Nothing was installed."
 if has_signing_identity; then
   codesign --force --deep --sign "$signing_identity" "$app"
   echo "Signed with \"$signing_identity\". macOS keeps the Accessibility permission after updates."
