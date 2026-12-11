@@ -46,6 +46,9 @@ pub struct LlmConfig {
     /// of this second check. The model often finds only some errors of a sentence in one
     /// answer (for example a word order error, but not the misspelled word next to it).
     pub second_pass: bool,
+    /// Also find clearly unnatural phrasing in the same request. Optional style suggestions
+    /// stay separate from grammar corrections and never cause a second request by themselves.
+    pub proofreading: bool,
     /// The words of the user dictionary, in lowercase. The request names the ones that its
     /// sentences contain, so that the model keeps them unchanged (see
     /// [`crate::prompt::KEEP_WORDS_NOTE`]). Not part of the settings: the integration sets it.
@@ -88,6 +91,7 @@ impl Default for LlmConfig {
             max_edit_ratio: 0.35,
             structured_output: false,
             second_pass: true,
+            proofreading: false,
             user_words: Arc::default(),
         }
     }
@@ -108,6 +112,7 @@ mod tests {
         assert_eq!(config.batch_size, 8);
         assert_eq!(config.reasoning_effort, "none");
         assert!(config.second_pass);
+        assert!(!config.proofreading);
     }
 
     #[test]

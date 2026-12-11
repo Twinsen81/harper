@@ -19,7 +19,33 @@ use crate::LlmConfig;
 
 /// Change this on any change to the prompt bytes or to the request parameters.
 /// It is part of every cache key, so old results become invalid.
-pub const PROMPT_VERSION: u32 = 5;
+pub const PROMPT_VERSION: u32 = 6;
+
+/// Optional instructions, included in the existing grammar request.
+const PROOFREADING_NOTE: &str = r#"
+Optional natural-phrasing check: in the SAME answer, you may also suggest a change to a grammatically correct sentence ONLY when it has a clearly unnatural collocation or awkward word order. Use kind "natural" for these suggestions and their changes. Do not mix grammar errors and natural phrasing for the same sentence: grammar takes priority. Do not polish already natural English, prefer synonyms, shorten wording merely for brevity, expand contractions, change regional usage, or add punctuation. Preserve meaning, intent, names, technical terms, facts, numbers and negation. An empty list is better than a marginal suggestion. Never label spelling or grammar errors as "natural".
+"#;
+
+fn configured_system_prompt(config: &LlmConfig, dialect: Dialect) -> String {
+    let prompt = system_prompt(dialect);
+    if !config.proofreading {
+        return prompt;
+    }
+    let prompt = prompt
+        .replace(
+            "- change a sentence that is already correct",
+            "- change a sentence that is already correct and naturally phrased",
+        )
+        .replace(
+            "- change word choice, tone, style or dialect",
+            "- change tone, formality or dialect; prefer the smallest useful change",
+        )
+        .replace(
+            "grammar|word|punctuation|clarity",
+            "grammar|word|punctuation|clarity|natural",
+        );
+    format!("{prompt}\n{PROOFREADING_NOTE}")
+}
 
 fn dialect_name(dialect: Dialect) -> &'static str {
     match dialect {
@@ -84,8 +110,8 @@ pub fn user_prompt(masked_sentences: &[String]) -> String {
 }
 
 /// The JSON schema of the answer.
-fn answer_schema() -> Value {
-    json!({
+fn answer_schema(proofreading: bool) -> Value {
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "fixes": {
@@ -119,7 +145,21 @@ fn answer_schema() -> Value {
         },
         "required": ["fixes"],
         "additionalProperties": false,
-    })
+    });
+    if proofreading {
+        for path in [
+            "/properties/fixes/items/properties/kind/enum",
+            "/properties/fixes/items/properties/changes/items/properties/kind/enum",
+        ] {
+            schema
+                .pointer_mut(path)
+                .unwrap()
+                .as_array_mut()
+                .unwrap()
+                .push(json!("natural"));
+        }
+    }
+    schema
 }
 
 /// Added to the user prompt, with the words of the user dictionary that the sentences contain.
@@ -162,7 +202,7 @@ pub fn request_body(
         "stream": false,
         "max_tokens": max_tokens,
         "messages": [
-            { "role": "system", "content": system_prompt(dialect) },
+            { "role": "system", "content": configured_system_prompt(config, dialect) },
             { "role": "user", "content": user },
         ],
     });
@@ -170,7 +210,7 @@ pub fn request_body(
     if config.structured_output {
         body["response_format"] = json!({
             "type": "json_schema",
-            "json_schema": { "name": "fixes", "strict": true, "schema": answer_schema() },
+            "json_schema": { "name": "fixes", "strict": true, "schema": answer_schema(config.proofreading) },
         });
     }
     set_model_fields(config, &mut body);
@@ -192,6 +232,27 @@ pub fn set_model_fields(config: &LlmConfig, body: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proofreading_is_optional_in_the_same_request_and_schema() {
+        let mut config = LlmConfig::default();
+        let baseline = request_body(&config, Dialect::American, &["A b c.".to_owned()], None);
+        assert_eq!(
+            baseline["messages"][0]["content"],
+            system_prompt(Dialect::American)
+        );
+        config.proofreading = true;
+        config.structured_output = true;
+        let body = request_body(&config, Dialect::American, &["A b c.".to_owned()], None);
+        assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+        assert!(
+            body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("clearly unnatural collocation")
+        );
+        assert!(body["response_format"]["json_schema"]["schema"]["properties"]["fixes"]["items"]["properties"]["kind"]["enum"].as_array().unwrap().contains(&json!("natural")));
+    }
 
     #[test]
     fn user_prompt_numbers_sentences_and_collapses_whitespace() {

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::LlmConfig;
-use crate::check::{Outcome, apply_fixes, combine, interpret, prepare};
+use crate::check::{Outcome, PROOFREADING_KIND, apply_fixes, combine, interpret, prepare};
 use crate::diagnostics::Diagnostics;
 use crate::prompt::{ECHO_NOTE, PROMPT_VERSION, set_model_fields};
 
@@ -28,6 +28,16 @@ const MAX_ECHO_RETRIES: usize = 4;
 
 /// The origin tag (rule name) of LLM lints.
 pub const LLM_ORIGIN_TAG: &str = "LocalLlm";
+pub const PROOFREADING_ORIGIN_TAG: &str = "LocalLlmProofreading";
+
+/// Proofreading lints carry a complete sentence for previewing, never a grammar underline.
+pub fn is_proofreading(lint: &Lint) -> bool {
+    lint.message.starts_with("[Proofread] ")
+}
+
+fn is_phrasing(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Fixed(fixes) if !fixes.is_empty() && fixes.iter().all(|fix| fix.kind == PROOFREADING_KIND))
+}
 
 /// Lower values are more important. Harper's own lints use 127 by default,
 /// so Harper wins when an LLM lint overlaps with one of them.
@@ -54,6 +64,7 @@ struct CacheKey {
     sentence: String,
     /// The user dictionary words of the sentence: the request names them.
     user_words: Vec<String>,
+    proofreading: bool,
 }
 
 impl CacheKey {
@@ -66,6 +77,7 @@ impl CacheKey {
             dialect,
             sentence: sentence.to_owned(),
             user_words: config.user_words_in(sentence),
+            proofreading: config.proofreading,
         }
     }
 }
@@ -268,7 +280,26 @@ impl LlmChecker {
                 return Err(error);
             }
         };
-        self.store(keys.iter().cloned().zip(outcomes.iter().cloned()));
+        // The model already considers a phrasing proposal grammatical and natural. Reuse it
+        // after acceptance instead of asking for more stylistic variants of the same text.
+        let phrased = batch.iter().zip(&outcomes).filter_map(|(text, outcome)| {
+            if let Outcome::Fixed(fixes) = outcome
+                && is_phrasing(outcome)
+            {
+                Some((
+                    CacheKey::new(config, dialect, &apply_fixes(text, fixes)),
+                    Outcome::Correct,
+                ))
+            } else {
+                None
+            }
+        });
+        self.store(
+            keys.iter()
+                .cloned()
+                .zip(outcomes.iter().cloned())
+                .chain(phrased),
+        );
         if !config.second_pass {
             self.trace(
                 "check_finished",
@@ -282,9 +313,19 @@ impl LlmChecker {
         let (outcomes, confirmed) = self
             .second_pass(config, dialect, &batch, outcomes, check_id)
             .await;
-        let confirmed = confirmed
-            .into_iter()
-            .map(|sentence| (CacheKey::new(config, dialect, &sentence), Outcome::Correct));
+        let confirmed = confirmed.into_iter().flat_map(|(sentence, outcome)| {
+            let accepted = if let Outcome::Fixed(fixes) = &outcome
+                && is_phrasing(&outcome)
+            {
+                Some((
+                    CacheKey::new(config, dialect, &apply_fixes(&sentence, fixes)),
+                    Outcome::Correct,
+                ))
+            } else {
+                None
+            };
+            std::iter::once((CacheKey::new(config, dialect, &sentence), outcome)).chain(accepted)
+        });
         self.store(
             keys.into_iter()
                 .zip(outcomes.iter().cloned())
@@ -385,12 +426,14 @@ impl LlmChecker {
         batch: &[String],
         mut outcomes: Vec<Outcome>,
         check_id: Option<u64>,
-    ) -> (Vec<Outcome>, Vec<String>) {
+    ) -> (Vec<Outcome>, Vec<(String, Outcome)>) {
         let fixed: Vec<(usize, String)> = outcomes
             .iter()
             .enumerate()
             .filter_map(|(i, outcome)| match outcome {
-                Outcome::Fixed(fixes) => Some((i, apply_fixes(&batch[i], fixes))),
+                Outcome::Fixed(fixes) if !is_phrasing(outcome) => {
+                    Some((i, apply_fixes(&batch[i], fixes)))
+                }
                 _ => None,
             })
             .collect();
@@ -412,6 +455,12 @@ impl LlmChecker {
 
         let mut confirmed = Vec::new();
         for ((index, corrected), outcome) in fixed.into_iter().zip(second) {
+            if is_phrasing(&outcome) {
+                // Grammar is complete. Keep the optional suggestion for the corrected text,
+                // so applying grammar reveals it from the cache without another request.
+                confirmed.push((corrected, outcome));
+                continue;
+            }
             match (&outcomes[index], outcome) {
                 (Outcome::Fixed(first), Outcome::Fixed(more)) => {
                     if let Some(joined) =
@@ -427,7 +476,9 @@ impl LlmChecker {
                         );
                     }
                 }
-                (_, Outcome::Correct | Outcome::Echo) => confirmed.push(corrected),
+                (_, Outcome::Correct | Outcome::Echo) => {
+                    confirmed.push((corrected, Outcome::Correct))
+                }
                 _ => {}
             }
         }
@@ -673,6 +724,24 @@ pub fn outcome_to_lints(sentence: &Sentence, outcome: &Outcome) -> Vec<Lint> {
     let Outcome::Fixed(fixes) = outcome else {
         return Vec::new();
     };
+
+    if is_phrasing(outcome) {
+        return vec![Lint {
+            span: sentence.span,
+            lint_kind: LintKind::Readability,
+            suggestions: vec![Suggestion::ReplaceWith(
+                apply_fixes(&sentence.text, fixes).chars().collect(),
+            )],
+            message: format!(
+                "[Proofread] {}",
+                fixes
+                    .iter()
+                    .find(|fix| !fix.why.is_empty())
+                    .map_or("More natural phrasing.", |fix| fix.why.as_str())
+            ),
+            priority: LLM_LINT_PRIORITY,
+        }];
+    }
 
     fixes
         .iter()
@@ -1158,6 +1227,103 @@ mod tests {
 
         assert!(matches!(outcomes[0], Outcome::Fixed(_)));
         assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn proofreading_is_cached_separately_and_never_starts_a_second_pass() {
+        let (endpoint, requests) = mock_server(vec![completion(json!([
+            {"id":1,"text":"We threw a party for her birthday.","kind":"natural","why":"Natural collocation."}
+        ]))]).await;
+        let config = LlmConfig {
+            enabled: true,
+            proofreading: true,
+            endpoint,
+            ..LlmConfig::default()
+        };
+        let checker = LlmChecker::default();
+        let text = "We made a party for her birthday.";
+        checker
+            .check_batch(&config, Dialect::American, vec![text.to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        let document = Document::new_plain_english_curated(text);
+        let lookup = checker.lookup(&config, Dialect::American, &document);
+        assert!(lookup.missing.is_empty());
+        assert_eq!(lookup.lints.len(), 1);
+        assert!(is_proofreading(&lookup.lints[0]));
+        assert_eq!(lookup.lints[0].span, Span::new(0, text.chars().count()));
+        assert!(
+            checker
+                .lookup(
+                    &config,
+                    Dialect::American,
+                    &Document::new_plain_english_curated("We threw a party for her birthday.")
+                )
+                .missing
+                .is_empty()
+        );
+        let mut off = config.clone();
+        off.proofreading = false;
+        assert_eq!(
+            checker
+                .lookup(&off, Dialect::American, &document)
+                .missing
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn grammar_second_pass_keeps_phrasing_cached_for_the_corrected_sentence() {
+        let (endpoint, requests) = mock_server(vec![
+            completion(
+                json!([{"id":1,"text":"We made a party for her birthday.","kind":"grammar"}]),
+            ),
+            completion(
+                json!([{"id":1,"text":"We threw a party for her birthday.","kind":"natural"}]),
+            ),
+        ])
+        .await;
+        let config = LlmConfig {
+            enabled: true,
+            proofreading: true,
+            endpoint,
+            ..LlmConfig::default()
+        };
+        let checker = LlmChecker::default();
+        checker
+            .check_batch(
+                &config,
+                Dialect::American,
+                vec!["We makes a party for her birthday.".to_owned()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 2);
+        let original = checker.lookup(
+            &config,
+            Dialect::American,
+            &Document::new_plain_english_curated("We makes a party for her birthday."),
+        );
+        assert!(!is_proofreading(&original.lints[0]));
+        let corrected = checker.lookup(
+            &config,
+            Dialect::American,
+            &Document::new_plain_english_curated("We made a party for her birthday."),
+        );
+        assert!(corrected.missing.is_empty());
+        assert!(is_proofreading(&corrected.lints[0]));
+        assert!(
+            checker
+                .lookup(
+                    &config,
+                    Dialect::American,
+                    &Document::new_plain_english_curated("We threw a party for her birthday.")
+                )
+                .missing
+                .is_empty()
+        );
     }
 
     #[tokio::test]

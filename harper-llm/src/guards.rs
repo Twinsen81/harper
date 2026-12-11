@@ -29,6 +29,10 @@ pub enum Rejection {
     HarperStyle,
     /// The fix changes too many words.
     EditRatio,
+    /// An optional rewrite changes a user dictionary word.
+    DictionaryWord,
+    /// A rewrite would replace a line break through keyboard input.
+    LineBreak,
 }
 
 static NEGATION: LazyLock<Regex> = LazyLock::new(|| {

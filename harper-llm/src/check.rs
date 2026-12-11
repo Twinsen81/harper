@@ -14,6 +14,9 @@ use crate::mask::{Masked, mask, unmask};
 use crate::prompt::{keep_words_note, request_body};
 use crate::response::{Change, Fix, parse_fixes};
 
+/// Optional phrasing changes use this kind in the existing response, never a second request.
+pub const PROOFREADING_KIND: &str = "natural";
+
 /// One suggested change inside a sentence. Offsets are `char`s, relative to the sentence.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SentenceFix {
@@ -98,12 +101,38 @@ pub fn interpret(
     let mut outcomes = vec![Outcome::Correct; prepared.sentences.len()];
     let mut seen = HashSet::new();
 
+    // Grammar takes priority even when a model returns the same sentence in both modes.
+    let mut fixes = fixes;
+    for fix in &mut fixes {
+        if fix.kind.eq_ignore_ascii_case(PROOFREADING_KIND) {
+            fix.kind = PROOFREADING_KIND.to_owned();
+        }
+    }
+    fixes.sort_by_key(|fix| fix.kind == PROOFREADING_KIND);
     for fix in fixes {
+        if fix.kind == PROOFREADING_KIND && !config.proofreading {
+            continue;
+        }
         let Some(index) = fix.id.checked_sub(1).filter(|&i| i < outcomes.len()) else {
             continue;
         };
         if !seen.insert(index) {
             continue;
+        }
+
+        if fix.kind == PROOFREADING_KIND {
+            let original = &prepared.sentences[index];
+            if let Some(fixed) = unmask(&fix.text, &prepared.masked[index].originals) {
+                let old_words = tokenize(original);
+                let new_words = tokenize(&fixed);
+                if config.user_words_in(original).iter().any(|word| {
+                    old_words.iter().filter(|token| *token == word).count()
+                        != new_words.iter().filter(|token| *token == word).count()
+                }) {
+                    outcomes[index] = Outcome::Rejected(Rejection::DictionaryWord);
+                    continue;
+                }
+            }
         }
 
         outcomes[index] = evaluate(
@@ -119,23 +148,40 @@ pub fn interpret(
 
 /// Checks one fix against its original sentence.
 pub fn evaluate(original: &str, masked: &Masked, fix: &Fix, max_edit_ratio: f64) -> Outcome {
+    let proofreading = fix.kind == PROOFREADING_KIND;
     let Some(fixed) = unmask(&fix.text, &masked.originals) else {
         return Outcome::Rejected(Rejection::Placeholders);
     };
 
     let hunks = to_hunks(original, &fixed);
     if hunks.is_empty() {
-        return if says_no_error(&fix.why) {
+        return if proofreading || says_no_error(&fix.why) {
             Outcome::Correct
         } else {
             Outcome::Echo
         };
     }
 
-    if says_no_error(&fix.why) {
+    if proofreading {
+        let chars: Vec<_> = original.chars().collect();
+        let line_break = |c: &char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+        if hunks.iter().any(|hunk| {
+            chars[hunk.start..hunk.end].iter().any(line_break)
+                || hunk.replacement.chars().any(|c| line_break(&c))
+        }) {
+            return Outcome::Rejected(Rejection::LineBreak);
+        }
+    }
+
+    if !proofreading && says_no_error(&fix.why) {
         return Outcome::Rejected(Rejection::SaysNoError);
     }
-    if let Some(rejection) = guard_fix(original, &fixed, &hunks, max_edit_ratio) {
+    let ratio = if proofreading {
+        max_edit_ratio.max(0.6)
+    } else {
+        max_edit_ratio
+    };
+    if let Some(rejection) = guard_fix(original, &fixed, &hunks, ratio) {
         return Outcome::Rejected(rejection);
     }
 
@@ -148,7 +194,22 @@ pub fn evaluate(original: &str, masked: &Masked, fix: &Fix, max_edit_ratio: f64)
             ..change.clone()
         })
         .collect();
-    let fixes = explained_fixes(original, hunks, &changes, &fix.kind, fix.why.trim());
+    let mut fixes = explained_fixes(original, hunks, &changes, &fix.kind, fix.why.trim());
+    if proofreading {
+        let words = |s: &str| {
+            tokenize(s)
+                .into_iter()
+                .filter(|word| word.chars().any(char::is_alphanumeric))
+                .map(|word| word.to_lowercase())
+                .collect::<Vec<_>>()
+        };
+        if words(original) == words(&fixed) {
+            return Outcome::Correct;
+        }
+        for part in &mut fixes {
+            part.kind = PROOFREADING_KIND.to_owned();
+        }
+    }
 
     if fixes.is_empty() {
         Outcome::Correct
@@ -546,6 +607,103 @@ mod tests {
 
         let user = prepared.body["messages"][1]["content"].as_str().unwrap();
         assert_eq!(user, "<s id=\"1\">Run ⟦0⟧ before you push.</s>");
+    }
+
+    #[test]
+    fn optional_phrasing_uses_the_same_answer_but_is_ignored_when_off() {
+        let sentence = "We made a party for her birthday.";
+        let mut config = LlmConfig::default();
+        let prepared = prepare(&config, Dialect::American, vec![sentence.to_owned()], None);
+        let response = completion(
+            json!([{"id":1,"text":"We threw a party for her birthday.","kind":"natural","why":"More natural collocation."}]),
+        );
+        assert_eq!(
+            interpret(&prepared, &config, &response).unwrap(),
+            [Outcome::Correct]
+        );
+        config.proofreading = true;
+        let outcomes = interpret(&prepared, &config, &response).unwrap();
+        assert_eq!(
+            apply(sentence, &outcomes[0]),
+            "We threw a party for her birthday."
+        );
+        assert!(
+            matches!(&outcomes[0], Outcome::Fixed(fixes) if fixes.iter().all(|fix| fix.kind == PROOFREADING_KIND))
+        );
+    }
+
+    #[test]
+    fn grammar_wins_if_a_model_also_returns_a_style_change_for_the_same_sentence() {
+        let config = LlmConfig {
+            proofreading: true,
+            ..LlmConfig::default()
+        };
+        let sentence = "She go to the office.";
+        let prepared = prepare(&config, Dialect::American, vec![sentence.to_owned()], None);
+        let response = completion(json!([
+            {"id":1,"text":"She walks to the office.","kind":"natural"},
+            {"id":1,"text":"She goes to the office.","kind":"grammar"}
+        ]));
+        let result = interpret(&prepared, &config, &response).unwrap();
+        assert_eq!(apply(sentence, &result[0]), "She goes to the office.");
+    }
+
+    #[test]
+    fn phrasing_guards_preserve_dictionary_words_numbers_negation_and_code() {
+        let config = LlmConfig {
+            proofreading: true,
+            user_words: std::sync::Arc::new(["flg".to_owned()].into()),
+            ..LlmConfig::default()
+        };
+        for (old, new, rejection) in [
+            (
+                "We made a flg for the party.",
+                "We made a flag for the party.",
+                Rejection::DictionaryWord,
+            ),
+            (
+                "We made 2 photos of the building.",
+                "We took 3 photos of the building.",
+                Rejection::Numbers,
+            ),
+            (
+                "We did not make a party.",
+                "We threw a party.",
+                Rejection::Negation,
+            ),
+            (
+                "We made a party with `flg`.",
+                "We threw a party with flg.",
+                Rejection::Placeholders,
+            ),
+        ] {
+            let prepared = prepare(&config, Dialect::American, vec![old.to_owned()], None);
+            let response = completion(json!([{"id":1,"text":new,"kind":"natural"}]));
+            assert_eq!(
+                interpret(&prepared, &config, &response).unwrap(),
+                [Outcome::Rejected(rejection)],
+                "{old}"
+            );
+        }
+    }
+
+    #[test]
+    fn optional_phrasing_never_reports_punctuation_or_capitalization_polish() {
+        let config = LlmConfig {
+            proofreading: true,
+            ..LlmConfig::default()
+        };
+        for (old, new) in [
+            ("We can meet tomorrow", "We can meet tomorrow."),
+            ("we can meet tomorrow.", "We can meet tomorrow."),
+        ] {
+            let prepared = prepare(&config, Dialect::American, vec![old.to_owned()], None);
+            let response = completion(json!([{"id":1,"text":new,"kind":"natural"}]));
+            assert_eq!(
+                interpret(&prepared, &config, &response).unwrap(),
+                [Outcome::Correct]
+            );
+        }
     }
 
     #[test]
