@@ -36,7 +36,7 @@ pub trait TextHandler: Send + Sync {
         suggestion: &Suggestion,
     ) -> TextResult<()>;
     /// PROTOTYPE: whether the editor's text ranges hold the characters of `span` in `snapshot`
-    /// and nothing else (no inline image or mention). "Fix all" then may retype the range.
+    /// and nothing else (no inline image or mention). "Fix all" refuses to replace an object.
     /// Returns `true` when the editor cannot tell.
     fn has_only_text(&self, _target: &TextTarget, _snapshot: &str, _span: Span<char>) -> bool {
         true

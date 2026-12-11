@@ -39,10 +39,7 @@ pub enum WritePath<T> {
     /// Type the replacement as native keyboard input into the confirmed selection.
     /// Used for every web view: Electron editors can accept an AXSelectedText write and ignore it.
     Keyboard(T),
-    /// Write the whole AXValue. Web rich-text editors rebuild their content from it
-    /// and drop line breaks, so only text without line breaks may take this path.
-    WholeValue(String),
-    /// Do not write: the range is not confirmed and the text has line breaks.
+    /// Do not write when the exact range or a safe input method cannot be confirmed.
     Refuse(String),
 }
 
@@ -71,13 +68,9 @@ impl TextInput {
     }
 }
 
-/// Chooses the write path from the result of selecting and confirming the range,
-/// the editor's text input, and the current editor text.
-pub fn choose_write_path<T>(
-    selected: Result<T, String>,
-    input: TextInput,
-    current: &str,
-) -> WritePath<T> {
+/// Chooses a range-only write path. Writing AXValue can destroy formatting and inline
+/// content even in a field with no line breaks.
+pub fn choose_write_path<T>(selected: Result<T, String>, input: TextInput) -> WritePath<T> {
     let reason = match (selected, input) {
         (Ok(selection), TextInput::SelectedText) => return WritePath::SelectedText(selection),
         (Ok(selection), TextInput::TypedText) => return WritePath::Keyboard(selection),
@@ -86,11 +79,7 @@ pub fn choose_write_path<T>(
         }
         (Err(reason), _) => reason,
     };
-    if has_line_break(current) {
-        WritePath::Refuse(reason)
-    } else {
-        WritePath::WholeValue(reason)
-    }
+    WritePath::Refuse(reason)
 }
 
 /// Splits `text` into chunks of at most `max_units` UTF-16 code units, on char
@@ -125,26 +114,52 @@ pub fn plan_edit(
     if snapshot != current || span.start > span.end || span.end > snapshot.chars().count() {
         return None;
     }
-    let (start, text) = match suggestion {
+    let (mut start, text): (_, String) = match suggestion {
         Suggestion::InsertAfter(text) => (span.end, text.iter().collect()),
         Suggestion::Remove => (span.start, String::new()),
         Suggestion::ReplaceWith(text) => (span.start, text.iter().collect()),
     };
+    let original: Vec<char> = snapshot
+        .chars()
+        .skip(start)
+        .take(span.end - start)
+        .collect();
+    let replacement: Vec<char> = text.chars().collect();
+    // LLM insertions are anchored to an existing word for the underline. Leave that word
+    // and its formatting in place, and insert only the new text.
+    let prefix = common_word_prefix(&original, &replacement);
+    let reverse = |chars: &[char]| chars[prefix..].iter().rev().copied().collect::<Vec<_>>();
+    let suffix = common_word_prefix(&reverse(&original), &reverse(&replacement));
+    start += prefix;
+    let end = span.end - suffix;
+    let text = replacement[prefix..replacement.len() - suffix]
+        .iter()
+        .collect();
     let units = |n| snapshot.chars().take(n).map(char::len_utf16).sum::<usize>() as isize;
     let location = units(start);
     Some(EditPlan {
-        chars: start..span.end,
+        chars: start..end,
         range: CFRange {
             location,
-            length: units(span.end) - location,
+            length: units(end) - location,
         },
         text,
-        original: snapshot
-            .chars()
-            .skip(start)
-            .take(span.end - start)
-            .collect(),
+        original: snapshot.chars().skip(start).take(end - start).collect(),
     })
+}
+
+/// Keeps whole unchanged words outside the native replacement selection.
+fn common_word_prefix(a: &[char], b: &[char]) -> usize {
+    let common = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let boundary = |chars: &[char], i: usize| {
+        i == 0
+            || i == chars.len()
+            || !(chars[i - 1].is_alphanumeric() && chars[i].is_alphanumeric())
+    };
+    (0..=common)
+        .rev()
+        .find(|&i| boundary(a, i) && boundary(b, i))
+        .unwrap_or(0)
 }
 
 /// Decides whether the editor's selection is the planned range. The selected text
@@ -321,6 +336,33 @@ mod tests {
     }
 
     #[test]
+    fn anchored_insertions_do_not_replace_existing_formatted_words() {
+        let text = "Read book and visit here";
+        for (word, replacement, expected) in [
+            ("book", "a book", "Read a book and visit here"),
+            ("here", "here.", "Read book and visit here."),
+        ] {
+            let plan = plan(text, span_of(text, word), &replace(replacement));
+            assert_eq!(plan.original, "");
+            assert_eq!(plan.range.length, 0);
+            assert_eq!(apply_utf16(text, &plan), expected);
+        }
+    }
+
+    #[test]
+    fn unchanged_words_around_a_correction_keep_their_formatting() {
+        let text = "🙂 Open teh link now";
+        let plan = plan(
+            text,
+            span_of(text, "Open teh link"),
+            &replace("Open the link"),
+        );
+        assert_eq!(plan.original, "teh");
+        assert_eq!(plan.text, "the");
+        assert_eq!(apply_utf16(text, &plan), "🙂 Open the link now");
+    }
+
+    #[test]
     fn stale_snapshot_is_rejected() {
         let snapshot = "first\nsecond teh";
         let span = span_of(snapshot, "teh");
@@ -364,13 +406,6 @@ mod tests {
         assert!(confirm_selection(false, None, "").is_err());
     }
 
-    const MULTI_LINE: [&str; 4] = [
-        "first line\nsecond teh",
-        "first line\r\nsecond teh",
-        "first line\u{2028}second teh",
-        "first line\u{2029}second teh",
-    ];
-
     const INPUTS: [TextInput; 3] = [
         TextInput::SelectedText,
         TextInput::TypedText,
@@ -379,60 +414,35 @@ mod tests {
 
     #[test]
     fn confirmed_range_uses_selected_text_when_it_is_settable() {
-        for text in ["one line teh", MULTI_LINE[0]] {
-            assert_eq!(
-                choose_write_path(Ok(()), TextInput::SelectedText, text),
-                WritePath::SelectedText(())
-            );
-        }
+        assert_eq!(
+            choose_write_path(Ok(()), TextInput::SelectedText),
+            WritePath::SelectedText(())
+        );
     }
 
     #[test]
     fn confirmed_range_is_typed_in_web_views_without_selected_text() {
         // Chromium: Conductor, Slack, Linear.
-        for text in ["one line teh", MULTI_LINE[0]] {
-            assert_eq!(
-                choose_write_path(Ok(()), TextInput::TypedText, text),
-                WritePath::Keyboard(())
-            );
-        }
+        assert_eq!(
+            choose_write_path(Ok(()), TextInput::TypedText),
+            WritePath::Keyboard(())
+        );
     }
 
     #[test]
-    fn other_editors_without_selected_text_are_never_typed_into() {
-        // Such editors can insert the key code ("a") in place of the event string.
+    fn unsupported_input_does_not_rewrite_the_field() {
         assert!(matches!(
-            choose_write_path(Ok(()), TextInput::None, "one line teh"),
-            WritePath::WholeValue(_)
+            choose_write_path(Ok(()), TextInput::None),
+            WritePath::Refuse(_)
         ));
-        for text in MULTI_LINE {
-            assert!(matches!(
-                choose_write_path(Ok(()), TextInput::None, text),
-                WritePath::Refuse(_)
-            ));
-        }
     }
 
     #[test]
-    fn multi_line_text_never_gets_a_whole_value_write() {
-        for text in MULTI_LINE {
-            for input in INPUTS {
-                let path = choose_write_path::<()>(Err("unconfirmed".to_owned()), input, text);
-                assert_eq!(
-                    path,
-                    WritePath::Refuse("unconfirmed".to_owned()),
-                    "{text:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn unconfirmed_single_line_text_keeps_the_whole_value_write() {
+    fn unconfirmed_selection_is_refused_for_every_input_method() {
         for input in INPUTS {
             assert_eq!(
-                choose_write_path::<()>(Err("unconfirmed".to_owned()), input, "one line teh"),
-                WritePath::WholeValue("unconfirmed".to_owned())
+                choose_write_path::<()>(Err("unconfirmed".to_owned()), input),
+                WritePath::Refuse("unconfirmed".to_owned())
             );
         }
     }

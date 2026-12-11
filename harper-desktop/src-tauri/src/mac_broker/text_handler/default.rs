@@ -6,10 +6,7 @@ use super::selection::{
 };
 use super::{TextHandler, TextResult, TextTarget};
 use accessibility::{attribute::AXUIElementAttributes, ui_element::AXUIElement};
-use core_foundation::{
-    base::{CFRange, TCFType},
-    string::CFString,
-};
+use core_foundation::base::CFRange;
 use harper_core::{Span, linting::Suggestion};
 
 /// Reads AXValue and replaces only the suggestion's range for editors without a
@@ -39,11 +36,10 @@ impl TextHandler for DefaultTextHandler {
             Err(error) => format!("not confirmed ({error})"),
         };
         let input = text_input(element);
-        let path = choose_write_path(selection, input, &current);
+        let path = choose_write_path(selection, input);
         let path_name = match &path {
             WritePath::SelectedText(_) => "selected text",
             WritePath::Keyboard(_) => "keyboard",
-            WritePath::WholeValue(_) => "whole value",
             WritePath::Refuse(_) => "refused",
         };
         eprintln!(
@@ -59,12 +55,8 @@ impl TextHandler for DefaultTextHandler {
                 Ok(())
             }
             WritePath::Keyboard((app, _)) => type_text(target.pid, &app, element, &plan.text),
-            WritePath::WholeValue(reason) => {
-                eprintln!("Writing the whole editor value: {reason}");
-                write_value(target, snapshot, span, suggestion)
-            }
             WritePath::Refuse(reason) => {
-                Err(format!("cannot locate the suggestion in multi-line text: {reason}").into())
+                Err(format!("cannot safely replace the suggestion: {reason}").into())
             }
         }
     }
@@ -102,20 +94,4 @@ fn select_planned_range(
         &plan.original,
     )?;
     Ok((app, range))
-}
-
-/// Applies the suggestion to the snapshot and writes the whole AXValue.
-fn write_value(
-    target: &TextTarget,
-    snapshot: &str,
-    span: Span<char>,
-    suggestion: &Suggestion,
-) -> TextResult<()> {
-    let mut chars = snapshot.chars().collect();
-    suggestion.apply(span, &mut chars);
-    let updated = chars.into_iter().collect::<String>();
-    target
-        .element
-        .set_value(CFString::new(&updated).as_CFType())?;
-    Ok(())
 }

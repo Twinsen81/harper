@@ -20,8 +20,8 @@ const APPLY_POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// until the editor shows that text. Stops at the first error. When the text of the editor is not
 /// `snapshot`, the first write fails and nothing is written.
 ///
-/// A combined edit retypes the text between its fixes on the keyboard path. When that text holds
-/// non-text content (an inline image, a mention), the fixes of that line are written one by one.
+/// Never retype the unchanged text between corrections. It can contain formatting, links,
+/// mentions or inline images that a plain-text replacement would destroy.
 pub fn write_edits(
     handler: &dyn TextHandler,
     target: &TextTarget,
@@ -32,16 +32,15 @@ pub fn write_edits(
     let steps: Vec<&TextEdit> = edits
         .iter()
         .rev()
-        .flat_map(|edit| {
-            if edit.parts.len() > 1 && !handler.has_only_text(target, snapshot, edit.combined.span)
-            {
-                eprintln!("Fix all: non-text content in a line, writing its fixes one by one");
-                edit.parts.iter().rev().collect()
-            } else {
-                vec![&edit.combined]
-            }
-        })
+        .flat_map(|edit| edit.parts.iter().rev())
         .collect();
+
+    if steps
+        .iter()
+        .any(|step| !handler.has_only_text(target, snapshot, step.span))
+    {
+        return Err("a correction contains non-text content".into());
+    }
 
     steps
         .into_iter()
@@ -172,8 +171,14 @@ mod tests {
             Ok(())
         }
 
-        fn has_only_text(&self, _target: &TextTarget, _snapshot: &str, _span: Span<char>) -> bool {
+        fn has_only_text(&self, _target: &TextTarget, snapshot: &str, span: Span<char>) -> bool {
+            // This fake editor has an inline object between words, outside the fixes.
             self.only_text
+                || !snapshot
+                    .chars()
+                    .skip(span.start)
+                    .take(span.len())
+                    .any(char::is_whitespace)
         }
     }
 
@@ -211,18 +216,20 @@ mod tests {
     const FIXED: &str = "We went to the store.\nThey bought apples.";
 
     #[test]
-    fn writes_one_edit_per_line_from_the_last_line() {
+    fn writes_only_the_corrections_from_last_to_first() {
         let editor = FakeEditor::new(TEXT, Some(0), true);
 
         write_edits(&editor, &target(), TEXT, &edits()).unwrap();
 
         assert_eq!(editor.text(), FIXED);
         let writes = editor.writes();
-        assert_eq!(writes.len(), 2);
+        assert_eq!(writes.len(), 4);
         assert_eq!(writes[0].0, TEXT);
-        assert_eq!(writes[0].2, "bought apples");
-        assert_eq!(writes[1].0, "We goed to the stor.\nThey bought apples.");
-        assert_eq!(writes[1].2, "went to the store");
+        assert_eq!(writes[0].2, "apples");
+        assert_eq!(writes[1].0, "We goed to the stor.\nThey buyed apples.");
+        assert_eq!(writes[1].2, "bought");
+        assert_eq!(writes[2].2, "store");
+        assert_eq!(writes[3].2, "went");
     }
 
     #[test]
@@ -232,7 +239,7 @@ mod tests {
         write_edits(&editor, &target(), TEXT, &edits()).unwrap();
 
         assert_eq!(editor.text(), FIXED);
-        assert_eq!(editor.writes().len(), 2);
+        assert_eq!(editor.writes().len(), 4);
     }
 
     #[test]
@@ -264,5 +271,34 @@ mod tests {
             .map(|(_, _, text)| text)
             .collect();
         assert_eq!(replacements, ["apples", "bought", "store", "went"]);
+    }
+
+    #[test]
+    fn formatted_text_links_and_mentions_between_fixes_are_never_selected() {
+        let text = "🙂 We goed past bold text, a link and @someone to the stor.\nNext line.";
+        let fixes = [fix(text, "goed", "went"), fix(text, "stor", "store")];
+        let editor = FakeEditor::new(text, Some(2), true);
+
+        write_edits(&editor, &target(), text, &line_edits(text, &fixes)).unwrap();
+
+        assert_eq!(
+            editor.text(),
+            "🙂 We went past bold text, a link and @someone to the store.\nNext line."
+        );
+        let writes = editor.writes();
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[0].1, fixes[1].span);
+        assert_eq!(writes[1].1, fixes[0].span);
+    }
+
+    #[test]
+    fn correction_that_crosses_an_inline_object_writes_nothing() {
+        let text = "We goed @someone home.";
+        let editor = FakeEditor::new(text, Some(0), false);
+        let edits = line_edits(text, &[fix(text, "goed @someone", "went with someone")]);
+
+        assert!(write_edits(&editor, &target(), text, &edits).is_err());
+        assert!(editor.writes().is_empty());
+        assert_eq!(editor.text(), text);
     }
 }

@@ -140,6 +140,9 @@ underlines in the other apps. Only the model finds errors:
   them, but it can still fix the words around them ("an Xbox", "The Jiras is open"). This adds
   only a few input tokens; in a test with 8 sentences the answer was not slower. After
   "Add to dict", the sentences with the word are checked again.
+- Corrections replace only their changed ranges. Text between corrections, including bold
+  text, links and mentions, stays in the editor. Undo grouping depends on the editor; you
+  may need one Undo per correction.
 - Escape, a click outside and a change of the text close the popup and write nothing.
 
 When the AI check is off, or when the last request could not connect to the model server or
