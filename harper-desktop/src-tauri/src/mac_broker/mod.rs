@@ -515,6 +515,10 @@ impl Drop for MacBroker {
 pub(super) type LintCallback<'a> = dyn FnMut(&str) -> BTreeMap<String, Vec<Lint>> + 'a;
 
 impl OsBroker for MacBroker {
+    fn set_diagnostic_log(&mut self, log: crate::suggestion_log::SuggestionLog) {
+        self.text_handler =
+            std::sync::Arc::new(text_handler::RoutingTextHandler::default().with_log(log));
+    }
     fn is_harper_desktop(app_id: &str) -> bool {
         app_id == BUNDLE_ID
     }

@@ -374,9 +374,12 @@ pub fn run_highlighter(has_parent: bool) {
     let active_log = suggestion_log.clone();
     let observer_tracker = tracker.clone();
     let observer_hidden = hidden_llm_lints.clone();
+    let mut field_trace = suggestion_log::FieldTrace::default();
+    broker.set_diagnostic_log(suggestion_log.clone());
     broker.set_text_observer(TextObserver {
         is_active: Box::new(move || active_log.is_enabled()),
         observe: Box::new(move |observed: &ObservedText| {
+            field_trace.observe(&observer_log, observed, Instant::now());
             let hidden = observer_hidden.borrow();
             let events = observer_tracker.borrow_mut().observe(
                 Observation {

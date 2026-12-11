@@ -15,7 +15,7 @@ use crate::prompt::{keep_words_note, request_body};
 use crate::response::{Change, Fix, parse_fixes};
 
 /// One suggested change inside a sentence. Offsets are `char`s, relative to the sentence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SentenceFix {
     pub start: usize,
     pub end: usize,
@@ -28,7 +28,8 @@ pub struct SentenceFix {
 }
 
 /// The result of the check for one sentence.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "result", content = "value", rename_all = "snake_case")]
 pub enum Outcome {
     /// The model did not change the sentence.
     Correct,

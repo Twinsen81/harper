@@ -20,11 +20,12 @@ use harper_core::spell::{Dictionary, MutableDictionary};
 use harper_core::{Dialect, Document, IgnoredLints};
 use harper_llm::{LLM_ORIGIN_TAG, LlmChecker, LlmConfig, batches, is_unreachable_error, sentences};
 use serde::Serialize;
+use serde_json::json;
 use tokio::runtime::{Builder, Runtime};
 
 use crate::config::{Config, LlmSettings};
 use crate::fix_all::{LlmSentence, LlmState};
-use crate::suggestion_log::{SuggestionLog, llm_check_events};
+use crate::suggestion_log::{SuggestionLog, llm_check_events, text_id};
 
 /// Shorter sentences are not sent: in chat apps they are mostly greetings and short answers.
 const MIN_SENTENCE_CHARS: usize = 15;
@@ -120,6 +121,22 @@ impl LlmWorker {
 
     /// Writes one `llm_check` event per checked sentence to `log` while the log is enabled.
     pub fn with_log(mut self, log: SuggestionLog) -> Self {
+        let active = log.clone();
+        let recorder = log.clone();
+        self.checker = self
+            .checker
+            .with_diagnostics(harper_llm::diagnostics::Diagnostics::new(
+                move || active.is_enabled(),
+                move |event| {
+                    let mut data = event.data;
+                    if let Some(fields) = data.as_object_mut() {
+                        fields.insert("check_id".to_owned(), json!(event.check_id));
+                        fields.insert("request_id".to_owned(), json!(event.request_id));
+                    }
+                    recorder.trace(event.stage, || data);
+                },
+            ));
+        log.trace("diagnostics_started", || json!({"schema": 1, "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id()}));
         self.log = Some(log);
         self
     }
@@ -145,6 +162,12 @@ impl LlmWorker {
         }
 
         if self.texts.len() >= MAX_TEXTS && !self.texts.contains_key(text) {
+            if let Some(log) = &self.log {
+                log.trace(
+                    "worker_text_cache_cleared",
+                    || json!({"entries": self.texts.len()}),
+                );
+            }
             self.texts.clear();
         }
 
@@ -175,10 +198,27 @@ impl LlmWorker {
         };
 
         if state.key.as_ref() != Some(&key) {
+            let started = Instant::now();
             let document = make_document();
+            let document_us = started.elapsed().as_micros();
+            let lookup_started = Instant::now();
             let lookup = self.checker.lookup(&settings.check, dialect, &document);
+            let lookup_us = lookup_started.elapsed().as_micros();
             let mut lints = lookup.lints;
+            let before_ignored = lints.len();
             ignored_lints.remove_ignored(&mut lints, &document);
+            if let Some(log) = &self.log {
+                log.trace("worker_lookup", || json!({
+                    "text_id": text_id(text), "text_chars": text.chars().count(), "text_bytes": text.len(),
+                    "document_us": document_us, "lookup_us": lookup_us,
+                    "generation": key.generation, "idle_ms": settings.idle_ms,
+                    "age_ms": state.first_seen.elapsed().as_millis(), "may_send": may_send,
+                    "llm_only": settings.llm_only, "complete_sentences_only": settings.check.complete_sentences_only,
+                    "min_words": settings.check.min_words, "missing_sentences": lookup.missing.len(),
+                    "short_sentences_skipped": lookup.missing.iter().filter(|s| s.chars().count() < MIN_SENTENCE_CHARS).count(),
+                    "lints": lints.len(), "ignored_lints": before_ignored - lints.len(),
+                }));
+            }
 
             state.lints = lints;
             state.missing = lookup
@@ -199,7 +239,7 @@ impl LlmWorker {
         let lints = state.lints.clone();
 
         if !missing.is_empty() {
-            self.send(&settings.check, dialect, missing);
+            self.send(&settings.check, dialect, missing, "typing", Some(text));
         }
 
         lints
@@ -264,7 +304,7 @@ impl LlmWorker {
     /// user asked for the check. Sentences that a request checks now are not sent again.
     pub fn check_now(&self, settings: &LlmSettings, dialect: Dialect, sentences: Vec<String>) {
         if settings.check.enabled && self.may_send() {
-            self.send(&settings.check, dialect, sentences);
+            self.send(&settings.check, dialect, sentences, "fix_all", None);
         }
     }
 
@@ -277,11 +317,27 @@ impl LlmWorker {
     }
 
     /// Checks the sentences on the background runtime. The results go to the checker's cache.
-    fn send(&self, config: &LlmConfig, dialect: Dialect, sentences: Vec<String>) {
+    fn send(
+        &self,
+        config: &LlmConfig,
+        dialect: Dialect,
+        sentences: Vec<String>,
+        reason: &'static str,
+        source: Option<&str>,
+    ) {
         let claimed = self.checker.claim(config, dialect, sentences);
         if claimed.is_empty() {
             return;
         }
+        let queued = Instant::now();
+        let job_id = self.log.as_ref().and_then(|log| {
+            log.trace("worker_scheduled", || {
+                json!({
+                    "reason": reason, "text_id": source.map(text_id), "sentences": claimed,
+                    "input_chars": claimed.iter().map(|s| s.chars().count()).sum::<usize>(),
+                })
+            })
+        });
 
         let checker = self.checker.clone();
         let retry_after = self.retry_after.clone();
@@ -292,8 +348,11 @@ impl LlmWorker {
         let log = self.log.clone();
 
         self.runtime.spawn(async move {
-            for batch in batches(&config, claimed) {
+            for (batch_index, batch) in batches(&config, claimed).into_iter().enumerate() {
                 let started = Instant::now();
+                if let Some(log) = &log {
+                    log.trace("worker_batch_started", || json!({"job_id": job_id, "batch_index": batch_index, "job_age_us": queued.elapsed().as_micros(), "sentences": batch}));
+                }
                 // Each failed batch is removed from the pending sentences, so it can be sent again.
                 let result = checker.check_batch(&config, dialect, batch.clone()).await;
                 let is_unreachable = result.as_ref().is_err_and(is_unreachable_error);
@@ -313,6 +372,7 @@ impl LlmWorker {
                 unreachable.store(is_unreachable, Ordering::SeqCst);
                 // PROTOTYPE: the time includes the wait for the request slot of the checker.
                 if let Some(log) = log.as_ref().filter(|log| log.is_enabled()) {
+                    log.trace("worker_batch_finished", || json!({"job_id": job_id, "batch_index": batch_index, "duration_us": started.elapsed().as_micros(), "outcomes": result.as_ref().ok(), "error": result.as_ref().err()}));
                     log.write(llm_check_events(&batch, &result, started.elapsed()));
                 }
             }
@@ -1081,7 +1141,7 @@ mod tests {
     }
 
     /// The JSON lines in the log files of `folder`, after the log wrote all queued events.
-    fn logged_lines(log: &SuggestionLog, folder: &std::path::Path) -> Vec<serde_json::Value> {
+    fn all_logged_lines(log: &SuggestionLog, folder: &std::path::Path) -> Vec<serde_json::Value> {
         log.flush();
         std::fs::read_dir(folder)
             .map(|entries| {
@@ -1097,6 +1157,13 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn logged_lines(log: &SuggestionLog, folder: &std::path::Path) -> Vec<serde_json::Value> {
+        all_logged_lines(log, folder)
+            .into_iter()
+            .filter(|line| line["event"] != "flow")
+            .collect()
     }
 
     /// Polls `folder` until `count` lines are logged (at most five seconds).
@@ -1135,6 +1202,25 @@ mod tests {
         assert_eq!(lines[0]["fixes"][0]["replacement"], "went");
         assert_eq!(lines[0]["fixes"][0]["why"], "Past tense.");
         assert!(lines[0]["duration_ms"].is_u64());
+        let flow = all_logged_lines(&log, &folder);
+        let queued = flow
+            .iter()
+            .find(|line| line["stage"] == "request_queued")
+            .unwrap();
+        let finished = flow
+            .iter()
+            .find(|line| line["stage"] == "request_finished")
+            .unwrap();
+        assert_eq!(queued["data"]["request_id"], finished["data"]["request_id"]);
+        assert!(queued["data"]["body"]["messages"].is_array());
+        assert!(
+            finished["data"]["response"]
+                .as_str()
+                .unwrap()
+                .contains("We went home.")
+        );
+        assert!(finished["data"]["queue_us"].is_u64());
+        assert!(finished["data"]["duration_us"].is_u64());
     }
 
     #[test]

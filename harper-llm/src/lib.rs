@@ -23,6 +23,7 @@
 pub mod check;
 pub mod checker;
 pub mod config;
+pub mod diagnostics;
 pub mod diff;
 pub mod guards;
 pub mod mask;

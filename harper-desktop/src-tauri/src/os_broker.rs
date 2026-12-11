@@ -15,6 +15,19 @@ pub struct ObservedText<'a> {
     pub text: &'a str,
     /// The lints that the overlay shows, after the typing hold.
     pub lints: &'a BTreeMap<String, Vec<Lint>>,
+    pub rectangles: &'a [ActionableLint],
+    pub metrics: TextReadMetrics,
+}
+
+/// Times of the existing operations, with no extra Accessibility calls for diagnostics.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct TextReadMetrics {
+    pub read_us: u64,
+    pub lint_us: u64,
+    pub bounds_us: u64,
+    pub direct_rectangles: usize,
+    pub fallback_rectangles: usize,
+    pub static_text_nodes: usize,
 }
 
 /// PROTOTYPE: called for each linted text field in each poll.
@@ -61,6 +74,7 @@ pub enum AccessibilityPermissionStatus {
 /// those APIs are platform-specific. This trait keeps the event loop and renderer independent from
 /// macOS accessibility and pointer APIs.
 pub trait OsBroker {
+    fn set_diagnostic_log(&mut self, _log: crate::suggestion_log::SuggestionLog) {}
     /// Identifies Harper for automatic-discovery exclusion, not for manual integration policy.
     ///
     /// Uses the configured bundle ID on macOS and the current executable path on Windows.

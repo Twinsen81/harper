@@ -5,7 +5,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 
 use chrono::{Local, NaiveDate, SecondsFormat};
@@ -37,6 +37,9 @@ struct Shared {
     /// `None` when the log has no folder.
     sender: Option<SyncSender<Message>>,
     drop_reported: AtomicBool,
+    dropped_records: AtomicU64,
+    next_seq: AtomicU64,
+    run: String,
 }
 
 enum Message {
@@ -81,6 +84,9 @@ impl SuggestionLog {
                 llm_only: AtomicBool::new(false),
                 sender,
                 drop_reported: AtomicBool::new(false),
+                dropped_records: AtomicU64::new(0),
+                next_seq: AtomicU64::new(0),
+                run: format!("{}-{:016x}", std::process::id(), fastrand::u64(..)),
             }),
         }
     }
@@ -91,6 +97,22 @@ impl SuggestionLog {
 
     pub fn is_enabled(&self) -> bool {
         self.shared.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Constructs payloads only while enabled. The writer thread serializes them to disk.
+    pub fn trace(&self, stage: &str, data: impl FnOnce() -> serde_json::Value) -> Option<u64> {
+        if !self.is_enabled() || self.shared.sender.is_none() {
+            return None;
+        }
+        let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.write(vec![Event::Flow {
+            run: self.shared.run.clone(),
+            seq,
+            dropped_records: self.shared.dropped_records.load(Ordering::Relaxed),
+            stage: stage.to_owned(),
+            data: data(),
+        }]);
+        Some(seq)
     }
 
     /// PROTOTYPE: sets the mode that the next records get in their `mode` field.
@@ -133,6 +155,7 @@ impl SuggestionLog {
             match sender.try_send(message) {
                 Ok(()) => {}
                 Err(TrySendError::Full(_)) => {
+                    self.shared.dropped_records.fetch_add(1, Ordering::Relaxed);
                     if !self.shared.drop_reported.swap(true, Ordering::Relaxed) {
                         eprintln!("Suggestion log: the queue is full, events are dropped");
                     }
@@ -220,13 +243,23 @@ fn append_lines(folder: &Path, lines: &BTreeMap<NaiveDate, String>) -> std::io::
         return Ok(());
     }
     fs::create_dir_all(folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700))?;
+    }
 
     for (date, text) in lines {
-        OpenOptions::new()
+        let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(folder.join(file_name(*date)))?
-            .write_all(text.as_bytes())?;
+            .open(folder.join(file_name(*date)))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(text.as_bytes())?;
     }
     Ok(())
 }
@@ -327,6 +360,10 @@ mod tests {
     fn a_disabled_log_creates_no_folder() {
         let folder = temp_folder("disabled").join("suggestion-log");
         let log = SuggestionLog::start(folder.clone());
+
+        log.trace("disabled", || {
+            panic!("a disabled log must not collect text")
+        });
 
         log.write(vec![event(FixAllOutcome::Busy)]);
         log.set_enabled(true);

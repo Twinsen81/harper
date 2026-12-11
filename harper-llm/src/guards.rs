@@ -10,7 +10,8 @@ use regex::Regex;
 use crate::diff::Hunk;
 
 /// Why a fix was rejected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Rejection {
     /// The model removed, repeated or reordered a protected-span placeholder.
     Placeholders,

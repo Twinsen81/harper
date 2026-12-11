@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 
 use crate::LlmConfig;
 use crate::check::{Outcome, apply_fixes, combine, interpret, prepare};
+use crate::diagnostics::Diagnostics;
 use crate::prompt::{ECHO_NOTE, PROMPT_VERSION, set_model_fields};
 
 /// The maximum number of echoed sentences that are sent again, per batch.
@@ -89,6 +90,7 @@ pub struct LlmChecker {
     request_slot: Arc<Semaphore>,
     /// Increases each time new outcomes are stored in the cache.
     generation: Arc<AtomicU64>,
+    diagnostics: Option<Diagnostics>,
 }
 
 impl Default for LlmChecker {
@@ -101,11 +103,73 @@ impl Default for LlmChecker {
             pending: Default::default(),
             request_slot: Arc::new(Semaphore::new(1)),
             generation: Default::default(),
+            diagnostics: None,
         }
     }
 }
 
 impl LlmChecker {
+    pub fn with_diagnostics(mut self, diagnostics: Diagnostics) -> Self {
+        self.diagnostics = Some(diagnostics);
+        self
+    }
+
+    fn trace_id(&self) -> Option<u64> {
+        self.diagnostics.as_ref().map(Diagnostics::id)
+    }
+
+    fn trace(
+        &self,
+        stage: &'static str,
+        check_id: Option<u64>,
+        request_id: Option<u64>,
+        data: impl FnOnce() -> Value,
+    ) {
+        if let Some(trace) = &self.diagnostics {
+            trace.emit(stage, check_id, request_id, data);
+        }
+    }
+
+    fn interpret_traced(
+        &self,
+        prepared: &crate::Prepared,
+        config: &LlmConfig,
+        body: &str,
+        check_id: Option<u64>,
+        pass: &str,
+    ) -> Result<Vec<Outcome>> {
+        let started = Instant::now();
+        let result = interpret(prepared, config, body);
+        self.trace("interpret", check_id, None, || {
+            json!({
+                "pass": pass, "duration_us": started.elapsed().as_micros(),
+                "sentences": prepared.sentences, "outcomes": result.as_ref().ok(),
+                "error": result.as_ref().err().map(ToString::to_string),
+            })
+        });
+        result
+    }
+
+    fn prepare_traced(
+        &self,
+        config: &LlmConfig,
+        dialect: Dialect,
+        batch: Vec<String>,
+        note: Option<&str>,
+        check_id: Option<u64>,
+        pass: &str,
+    ) -> crate::Prepared {
+        let started = Instant::now();
+        let prepared = prepare(config, dialect, batch, note);
+        self.trace("prepare", check_id, None, || json!({
+            "pass": pass, "duration_us": started.elapsed().as_micros(),
+            "input_chars": prepared.sentences.iter().map(|text| text.chars().count()).sum::<usize>(),
+            "sentence_count": prepared.sentences.len(),
+            "protected_spans": prepared.masked.iter().map(|masked| masked.originals.len()).sum::<usize>(),
+        }));
+        prepared
+    }
+
     /// A number that increases each time [`Self::check_batch`] stores new outcomes.
     /// Callers can keep the result of [`Self::lookup`] until this number changes.
     pub fn generation(&self) -> u64 {
@@ -115,9 +179,12 @@ impl LlmChecker {
     /// Gets the cached lints for `document` and the sentences that are not checked yet.
     /// This function does not send requests.
     pub fn lookup(&self, config: &LlmConfig, dialect: Dialect, document: &Document) -> Lookup {
+        let started = Instant::now();
         let mut cache = self.cache.lock().unwrap();
 
-        sentences(document, config)
+        let sentences = sentences(document, config);
+        let count = sentences.len();
+        let lookup = sentences
             .into_iter()
             .fold(Lookup::default(), |mut lookup, sentence| {
                 match cache.get(&CacheKey::new(config, dialect, &sentence.text)) {
@@ -125,7 +192,17 @@ impl LlmChecker {
                     None => lookup.missing.push(sentence.text),
                 }
                 lookup
+            });
+        let entries = cache.len();
+        drop(cache);
+        self.trace("cache_lookup", None, None, || {
+            json!({
+                "duration_us": started.elapsed().as_micros(), "sentences": count,
+                "hits": count - lookup.missing.len(), "misses": lookup.missing.len(),
+                "lints": lookup.lints.len(), "cache_entries": entries,
             })
+        });
+        lookup
     }
 
     /// Marks the sentences as pending and returns only the sentences
@@ -137,11 +214,15 @@ impl LlmChecker {
         sentences: Vec<String>,
     ) -> Vec<String> {
         let mut pending = self.pending.lock().unwrap();
-
-        sentences
+        let requested = sentences.len();
+        let claimed: Vec<String> = sentences
             .into_iter()
             .filter(|sentence| pending.insert(CacheKey::new(config, dialect, sentence)))
-            .collect()
+            .collect();
+        let pending_count = pending.len();
+        drop(pending);
+        self.trace("claim", None, None, || json!({"requested": requested, "claimed": claimed.len(), "pending_sentences": pending_count}));
+        claimed
     }
 
     /// Checks one batch (see [`batches`]), stores the outcomes in the cache and returns them
@@ -158,12 +239,20 @@ impl LlmChecker {
         dialect: Dialect,
         batch: Vec<String>,
     ) -> Result<Vec<Outcome>> {
+        let started = Instant::now();
+        let check_id = self.trace_id();
+        self.trace(
+            "check_started",
+            check_id,
+            None,
+            || json!({"sentences": batch, "second_pass": config.second_pass}),
+        );
         let keys: Vec<CacheKey> = batch
             .iter()
             .map(|sentence| CacheKey::new(config, dialect, sentence))
             .collect();
 
-        let result = self.first_pass(config, dialect, &batch).await;
+        let result = self.first_pass(config, dialect, &batch, check_id).await;
 
         {
             let mut pending = self.pending.lock().unwrap();
@@ -172,13 +261,27 @@ impl LlmChecker {
             }
         }
 
-        let outcomes = result?;
+        let outcomes = match result {
+            Ok(outcomes) => outcomes,
+            Err(error) => {
+                self.trace("check_failed", check_id, None, || json!({"duration_us": started.elapsed().as_micros(), "error": error.to_string()}));
+                return Err(error);
+            }
+        };
         self.store(keys.iter().cloned().zip(outcomes.iter().cloned()));
         if !config.second_pass {
+            self.trace(
+                "check_finished",
+                check_id,
+                None,
+                || json!({"duration_us": started.elapsed().as_micros(), "outcomes": outcomes}),
+            );
             return Ok(outcomes);
         }
 
-        let (outcomes, confirmed) = self.second_pass(config, dialect, &batch, outcomes).await;
+        let (outcomes, confirmed) = self
+            .second_pass(config, dialect, &batch, outcomes, check_id)
+            .await;
         let confirmed = confirmed
             .into_iter()
             .map(|sentence| (CacheKey::new(config, dialect, &sentence), Outcome::Correct));
@@ -188,17 +291,33 @@ impl LlmChecker {
                 .chain(confirmed),
         );
 
+        self.trace(
+            "check_finished",
+            check_id,
+            None,
+            || json!({"duration_us": started.elapsed().as_micros(), "outcomes": outcomes}),
+        );
         Ok(outcomes)
     }
 
     fn store(&self, outcomes: impl Iterator<Item = (CacheKey, Outcome)>) {
+        let mut stored = 0;
+        let entries;
         {
             let mut cache = self.cache.lock().unwrap();
             for (key, outcome) in outcomes {
                 cache.put(key, Arc::new(outcome));
+                stored += 1;
             }
+            entries = cache.len();
         }
         self.generation.fetch_add(1, Ordering::Release);
+        self.trace(
+            "cache_store",
+            None,
+            None,
+            || json!({"stored": stored, "cache_entries": entries, "generation": self.generation()}),
+        );
     }
 
     /// Checks one batch without the cache and returns one outcome per sentence, with the
@@ -209,11 +328,15 @@ impl LlmChecker {
         dialect: Dialect,
         batch: Vec<String>,
     ) -> Result<Vec<Outcome>> {
-        let outcomes = self.first_pass(config, dialect, &batch).await?;
+        let check_id = self.trace_id();
+        let outcomes = self.first_pass(config, dialect, &batch, check_id).await?;
         if !config.second_pass {
             return Ok(outcomes);
         }
-        Ok(self.second_pass(config, dialect, &batch, outcomes).await.0)
+        Ok(self
+            .second_pass(config, dialect, &batch, outcomes, check_id)
+            .await
+            .0)
     }
 
     /// The first check of a batch.
@@ -226,10 +349,14 @@ impl LlmChecker {
         config: &LlmConfig,
         dialect: Dialect,
         batch: &[String],
+        check_id: Option<u64>,
     ) -> Result<Vec<Outcome>> {
-        let prepared = prepare(config, dialect, batch.to_vec(), None);
-        let body = self.complete(config, &prepared.body).await?;
-        let mut outcomes = interpret(&prepared, config, &body)?;
+        let prepared =
+            self.prepare_traced(config, dialect, batch.to_vec(), None, check_id, "first");
+        let body = self
+            .complete_traced(config, &prepared.body, check_id, "first")
+            .await?;
+        let mut outcomes = self.interpret_traced(&prepared, config, &body, check_id, "first")?;
 
         let echoes: Vec<usize> = (0..outcomes.len())
             .filter(|&i| outcomes[i] == Outcome::Echo)
@@ -237,7 +364,7 @@ impl LlmChecker {
 
         for (retry, index) in echoes.into_iter().enumerate() {
             outcomes[index] = if retry < MAX_ECHO_RETRIES {
-                self.retry_echo(config, dialect, &prepared.sentences[index])
+                self.retry_echo(config, dialect, &prepared.sentences[index], check_id)
                     .await?
             } else {
                 Outcome::Correct
@@ -257,6 +384,7 @@ impl LlmChecker {
         dialect: Dialect,
         batch: &[String],
         mut outcomes: Vec<Outcome>,
+        check_id: Option<u64>,
     ) -> (Vec<Outcome>, Vec<String>) {
         let fixed: Vec<(usize, String)> = outcomes
             .iter()
@@ -271,9 +399,14 @@ impl LlmChecker {
         }
 
         let corrected: Vec<String> = fixed.iter().map(|(_, text)| text.clone()).collect();
-        let prepared = prepare(config, dialect, corrected, None);
-        let second = match self.complete(config, &prepared.body).await {
-            Ok(body) => interpret(&prepared, config, &body).unwrap_or_default(),
+        let prepared = self.prepare_traced(config, dialect, corrected, None, check_id, "second");
+        let second = match self
+            .complete_traced(config, &prepared.body, check_id, "second")
+            .await
+        {
+            Ok(body) => self
+                .interpret_traced(&prepared, config, &body, check_id, "second")
+                .unwrap_or_default(),
             Err(_) => Vec::new(),
         };
 
@@ -285,6 +418,13 @@ impl LlmChecker {
                         combine(&batch[index], first, &more, config.max_edit_ratio)
                     {
                         outcomes[index] = joined;
+                    } else {
+                        self.trace(
+                            "second_pass_rejected",
+                            check_id,
+                            None,
+                            || json!({"sentence": batch[index], "first": first, "second": more}),
+                        );
                     }
                 }
                 (_, Outcome::Correct | Outcome::Echo) => confirmed.push(corrected),
@@ -299,10 +439,21 @@ impl LlmChecker {
         config: &LlmConfig,
         dialect: Dialect,
         sentence: &str,
+        check_id: Option<u64>,
     ) -> Result<Outcome> {
-        let prepared = prepare(config, dialect, vec![sentence.to_owned()], Some(ECHO_NOTE));
-        let body = self.complete(config, &prepared.body).await?;
-        let outcome = interpret(&prepared, config, &body)?
+        let prepared = self.prepare_traced(
+            config,
+            dialect,
+            vec![sentence.to_owned()],
+            Some(ECHO_NOTE),
+            check_id,
+            "echo_retry",
+        );
+        let body = self
+            .complete_traced(config, &prepared.body, check_id, "echo_retry")
+            .await?;
+        let outcome = self
+            .interpret_traced(&prepared, config, &body, check_id, "echo_retry")?
             .pop()
             .unwrap_or(Outcome::Correct);
 
@@ -315,7 +466,8 @@ impl LlmChecker {
     /// Sends one minimal chat completions request, so that the model server loads the
     /// configured model before the first real check. The answer is not used.
     pub async fn warm_up(&self, config: &LlmConfig) -> Result<()> {
-        self.complete(config, &warm_up_body(config)).await?;
+        self.complete_traced(config, &warm_up_body(config), None, "warm_up")
+            .await?;
         Ok(())
     }
 
@@ -344,20 +496,69 @@ impl LlmChecker {
 
     /// Sends one chat completions request and returns the response body.
     pub async fn complete(&self, config: &LlmConfig, body: &Value) -> Result<String> {
-        let _slot = self.request_slot.acquire().await?;
+        self.complete_traced(config, body, None, "external").await
+    }
 
-        let response = self
+    async fn complete_traced(
+        &self,
+        config: &LlmConfig,
+        body: &Value,
+        check_id: Option<u64>,
+        pass: &str,
+    ) -> Result<String> {
+        let queued = Instant::now();
+        let request_id = self.trace_id();
+        let serialized = body.to_string();
+        let serialize_us = queued.elapsed().as_micros();
+        let tracing = Instant::now();
+        self.trace("request_queued", check_id, request_id, || json!({"pass": pass, "body": body, "request_bytes": serialized.len(), "timeout_ms": config.timeout_ms, "serialize_us": serialize_us}));
+        let diagnostics_us = tracing.elapsed().as_micros();
+        let waiting = Instant::now();
+        let _slot = self.request_slot.acquire().await?;
+        let started = Instant::now();
+        let queue_us = waiting.elapsed().as_micros();
+        self.trace(
+            "request_started",
+            check_id,
+            request_id,
+            || json!({"pass": pass, "queue_us": queue_us, "serialize_us": serialize_us, "diagnostics_us": diagnostics_us}),
+        );
+
+        let response = match self
             .client
             .post(&config.endpoint)
             .timeout(Duration::from_millis(config.timeout_ms))
             .header("Content-Type", "application/json")
-            .body(body.to_string())
+            .body(serialized)
             .send()
             .await
-            .with_context(|| format!("Unable to send the LLM request to {}", config.endpoint))?;
+        {
+            Ok(response) => response,
+            Err(error) => {
+                self.trace("request_failed", check_id, request_id, || json!({"pass": pass, "queue_us": queue_us, "duration_us": started.elapsed().as_micros(), "connect": error.is_connect(), "timeout": error.is_timeout(), "body": error.is_body()}));
+                return Err(error).with_context(|| {
+                    format!("Unable to send the LLM request to {}", config.endpoint)
+                });
+            }
+        };
 
         let status = response.status();
-        let text = response.text().await?;
+        let headers_us = started.elapsed().as_micros();
+        let text = match response.text().await {
+            Ok(text) => text,
+            Err(error) => {
+                self.trace("request_failed", check_id, request_id, || json!({"pass": pass, "status": status.as_u16(), "duration_us": started.elapsed().as_micros(), "timeout": error.is_timeout(), "body": error.is_body()}));
+                return Err(error.into());
+            }
+        };
+        self.trace("request_finished", check_id, request_id, || {
+            let parsed = serde_json::from_str::<Value>(&text).ok();
+            json!({"pass": pass, "queue_us": queue_us, "headers_us": headers_us,
+                "serialize_us": serialize_us, "diagnostics_us": diagnostics_us,
+                "duration_us": started.elapsed().as_micros(), "total_us": queued.elapsed().as_micros(),
+                "status": status.as_u16(), "response_bytes": text.len(), "response_chars": text.chars().count(),
+                "usage": parsed.as_ref().and_then(|value| value.get("usage")), "server_stats": parsed.as_ref().and_then(|value| value.get("stats")), "response": text})
+        });
 
         if !status.is_success() {
             return Err(anyhow!("The LLM server returned {status}: {text}"));
@@ -658,6 +859,134 @@ mod tests {
         });
 
         (format!("http://{address}/v1/chat/completions"), requests)
+    }
+
+    #[tokio::test]
+    async fn diagnostics_keep_complete_requests_and_responses() {
+        let response = json!({"choices": [{"message": {"content": "🙂 reply\n".repeat(4000)}}], "usage": {"completion_tokens": 42}}).to_string();
+        let (endpoint, _) = mock_server(vec![response.clone()]).await;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let captured = records.clone();
+        let checker = LlmChecker::default().with_diagnostics(Diagnostics::new(
+            || true,
+            move |event| captured.lock().unwrap().push(event),
+        ));
+        let body = json!({"messages": [{"role": "user", "content": "A long formatted draft\n".repeat(2000)}]});
+        let config = LlmConfig {
+            endpoint,
+            ..LlmConfig::default()
+        };
+        assert_eq!(checker.complete(&config, &body).await.unwrap(), response);
+        let records = records.lock().unwrap();
+        let queued = records
+            .iter()
+            .find(|event| event.stage == "request_queued")
+            .unwrap();
+        let finished = records
+            .iter()
+            .find(|event| event.stage == "request_finished")
+            .unwrap();
+        assert_eq!(queued.data["body"], body);
+        assert_eq!(finished.data["response"], response);
+        assert_eq!(finished.data["usage"]["completion_tokens"], 42);
+        assert_eq!(queued.request_id, finished.request_id);
+        assert_eq!(finished.data["response_bytes"], response.len());
+        assert!(finished.data["queue_us"].is_u64());
+        assert!(finished.data["duration_us"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn diagnostics_link_guard_rejections_to_the_raw_reply() {
+        let response = completion(
+            json!([{"id": 1, "text": "I do not like it.", "kind": "grammar", "why": "Changed meaning."}]),
+        );
+        let (endpoint, _) = mock_server(vec![response]).await;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let captured = records.clone();
+        let checker = LlmChecker::default().with_diagnostics(Diagnostics::new(
+            || true,
+            move |event| captured.lock().unwrap().push(event),
+        ));
+        let config = LlmConfig {
+            endpoint,
+            ..LlmConfig::default()
+        };
+        let outcomes = checker
+            .check_batch(&config, Dialect::American, vec!["I like it.".to_owned()])
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes,
+            [Outcome::Rejected(crate::guards::Rejection::Negation)]
+        );
+        let records = records.lock().unwrap();
+        let response = records
+            .iter()
+            .find(|event| event.stage == "request_finished")
+            .unwrap();
+        let parsed = records
+            .iter()
+            .find(|event| event.stage == "interpret")
+            .unwrap();
+        assert_eq!(response.check_id, parsed.check_id);
+        assert!(
+            response.data["response"]
+                .as_str()
+                .unwrap()
+                .contains("I do not like it.")
+        );
+        assert_eq!(parsed.data["outcomes"][0]["result"], "rejected");
+        assert_eq!(parsed.data["outcomes"][0]["value"], "negation");
+    }
+
+    #[tokio::test]
+    async fn diagnostics_record_queueing_before_the_request_gets_a_slot() {
+        let (endpoint, _) = mock_server(vec!["{}".to_owned()]).await;
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let captured = records.clone();
+        let queued = Arc::new(tokio::sync::Notify::new());
+        let notify = queued.clone();
+        let checker = LlmChecker::default().with_diagnostics(Diagnostics::new(
+            || true,
+            move |event| {
+                let is_queued = event.stage == "request_queued";
+                captured.lock().unwrap().push(event);
+                if is_queued {
+                    notify.notify_one();
+                }
+            },
+        ));
+        let slot = checker.request_slot.acquire().await.unwrap();
+        let sending = checker.clone();
+        let config = LlmConfig {
+            endpoint,
+            ..LlmConfig::default()
+        };
+        let task =
+            tokio::spawn(async move { sending.complete(&config, &json!({"messages": []})).await });
+        tokio::time::timeout(Duration::from_secs(2), queued.notified())
+            .await
+            .unwrap();
+        assert_eq!(
+            records
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| event.stage)
+                .collect::<Vec<_>>(),
+            ["request_queued"]
+        );
+        drop(slot);
+        task.await.unwrap().unwrap();
+        assert_eq!(
+            records
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|event| event.stage)
+                .collect::<Vec<_>>(),
+            ["request_queued", "request_started", "request_finished"]
+        );
     }
 
     #[tokio::test]

@@ -10,11 +10,13 @@
 
 mod cleanup;
 mod event;
+mod flow;
 mod sentence;
 mod tracker;
 mod writer;
 
 pub use event::llm_check_events;
+pub use flow::{FieldTrace, text_id};
 pub use sentence::sentence_around;
 pub use tracker::{FixAllResult, Observation, Tracker, UserAction};
 pub use writer::SuggestionLog;

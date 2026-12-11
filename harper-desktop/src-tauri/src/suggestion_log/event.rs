@@ -162,6 +162,14 @@ impl From<&SentenceFix> for LlmFix {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
+    /// Detailed flow diagnostics. Payloads can contain full input and model responses.
+    Flow {
+        run: String,
+        seq: u64,
+        dropped_records: u64,
+        stage: String,
+        data: serde_json::Value,
+    },
     /// A suggestion appeared for the first time.
     Shown(SuggestionInfo),
     /// The user applied a suggestion.

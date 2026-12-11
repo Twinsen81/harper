@@ -1072,6 +1072,7 @@ mod tests {
                 Event::AppliedManually { .. } => "applied_manually",
                 Event::Gone { .. } => "gone",
                 Event::LlmCheck { .. } => "llm_check",
+                Event::Flow { .. } => "flow",
             })
             .collect()
     }

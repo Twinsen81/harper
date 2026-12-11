@@ -20,8 +20,9 @@ use std::{
     ptr,
 };
 
-use crate::os_broker::{ObservedText, TextObserver};
+use crate::os_broker::{ObservedText, TextObserver, TextReadMetrics};
 use crate::rect::{ActionableLint, FixAllWriter, Rect};
+use std::time::Instant;
 
 use super::LintCallback;
 use super::ax_walk::{WalkFlow, WalkScope, walk_ax_tree};
@@ -176,29 +177,25 @@ impl RectCollector<'_> {
             bundle_id: self.bundle_id.clone(),
             element: element.clone(),
         };
+        let started = Instant::now();
         let Ok(string) = self.handler.read_text(&target) else {
             self.read_failed.set(true);
             return WalkFlow::Continue;
         };
         self.text_chars.set(string.chars().count());
+        let read_us = started.elapsed().as_micros() as u64;
 
         let mut rects = self.rects.borrow_mut();
+        let lint_started = Instant::now();
         let organized_lints = (self.lint_text.borrow_mut())(&string);
-        if let Some(observation) = &self.observation {
-            let mut observation = observation.borrow_mut();
-            if (observation.observer.is_active)() {
-                let field = observation.field_ids.id_of(element);
-                (observation.observer.observe)(&ObservedText {
-                    field,
-                    app: &self.bundle_id,
-                    text: &string,
-                    lints: &organized_lints,
-                });
-            } else {
-                observation.field_ids.forget_all();
-            }
-        }
+        let lint_us = lint_started.elapsed().as_micros() as u64;
+        let observed_lints = self
+            .observation
+            .as_ref()
+            .filter(|observer| (observer.borrow().observer.is_active)())
+            .map(|_| organized_lints.clone());
         let fix_all_writer = fix_all_writer(&target, &string, &self.handler);
+        let bounds_started = Instant::now();
         let bounds = TextRangeBounds::new(element, &string);
 
         for (rule_name, lints) in organized_lints {
@@ -233,6 +230,30 @@ impl RectCollector<'_> {
                         .with_fix_all_writer(fix_all_writer.clone()),
                     );
                 }
+            }
+        }
+
+        if let Some(observation) = &self.observation {
+            let mut observation = observation.borrow_mut();
+            if let Some(lints) = &observed_lints {
+                let field = observation.field_ids.id_of(element);
+                (observation.observer.observe)(&ObservedText {
+                    field,
+                    app: &self.bundle_id,
+                    text: &string,
+                    lints,
+                    rectangles: &rects,
+                    metrics: TextReadMetrics {
+                        read_us,
+                        lint_us,
+                        bounds_us: bounds_started.elapsed().as_micros() as u64,
+                        direct_rectangles: bounds.direct.get(),
+                        fallback_rectangles: bounds.fallback.get(),
+                        static_text_nodes: bounds.static_texts.get().map_or(0, Vec::len),
+                    },
+                });
+            } else {
+                observation.field_ids.forget_all();
             }
         }
 
@@ -335,6 +356,8 @@ pub struct TextRangeBounds<'a> {
     element: &'a AXUIElement,
     full_chars: Vec<char>,
     static_texts: OnceCell<Vec<(AXUIElement, Range<usize>)>>,
+    direct: Cell<usize>,
+    fallback: Cell<usize>,
 }
 
 impl<'a> TextRangeBounds<'a> {
@@ -344,6 +367,8 @@ impl<'a> TextRangeBounds<'a> {
             element,
             full_chars: full_text.chars().collect(),
             static_texts: OnceCell::new(),
+            direct: Cell::new(0),
+            fallback: Cell::new(0),
         }
     }
 
@@ -352,10 +377,12 @@ impl<'a> TextRangeBounds<'a> {
     pub fn rect(&self, start_index: usize, length: usize) -> Option<Rect> {
         let (start, units) = utf16_text_range(&self.full_chars, start_index, length)?;
         if let Ok(Some(rect)) = element_rect_for_text_range(self.element, start, units) {
+            self.direct.set(self.direct.get() + 1);
             return Some(rect);
         }
 
-        self.static_texts
+        let rect = self
+            .static_texts
             .get_or_init(|| static_texts(self.element, &self.full_chars))
             .iter()
             .filter(|(_, range)| start_index >= range.start && start_index + length <= range.end)
@@ -368,7 +395,11 @@ impl<'a> TextRangeBounds<'a> {
                 element_rect_for_text_range(child, start, units)
                     .ok()
                     .flatten()
-            })
+            });
+        if rect.is_some() {
+            self.fallback.set(self.fallback.get() + 1);
+        }
+        rect
     }
 }
 
