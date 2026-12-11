@@ -4,6 +4,7 @@
 
 use std::sync::LazyLock;
 
+use harper_core::spell::{Dictionary, FstDictionary};
 use regex::Regex;
 
 use crate::diff::Hunk;
@@ -15,7 +16,7 @@ pub enum Rejection {
     Placeholders,
     /// The model's own reason says that nothing was wrong.
     SaysNoError,
-    /// The number of negation words changed.
+    /// The number of negation words changed, including common contraction typos.
     Negation,
     /// The numbers changed.
     Numbers,
@@ -30,7 +31,7 @@ pub enum Rejection {
 }
 
 static NEGATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:not|no|never|none|nobody|nothing|nowhere|neither|nor|cannot)\b|n['’]t\b")
+    Regex::new(r"(?i)\b(?:not|no|never|none|nobody|nothing|nowhere|neither|nor|cannot|dont|dnt|doesnt|didnt|isnt|arent|wasnt|werent|cant|couldnt|wont|wouldnt|shouldnt|hasnt|havent|hadnt|mustnt|neednt)\b|n['’]t\b")
         .unwrap()
 });
 static NUMBER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d+(?:[.,:/]\d+)*").unwrap());
@@ -93,7 +94,7 @@ pub fn guard_fix(
 
     let changed: usize = hunks
         .iter()
-        .map(|hunk| count_words(&slice(hunk.start, hunk.end)).max(count_words(&hunk.replacement)))
+        .map(|hunk| changed_words(&slice(hunk.start, hunk.end), &hunk.replacement))
         .sum();
     let total = count_words(original).max(1);
 
@@ -102,6 +103,55 @@ pub fn guard_fix(
     }
 
     None
+}
+
+/// Case, apostrophe and small spelling corrections are not sentence rewrites. Count the
+/// remaining word changes against the ratio, keeping the limit for paraphrases.
+fn changed_words(original: &str, fixed: &str) -> usize {
+    let old = all(&WORD, original);
+    let new = all(&WORD, fixed);
+    if old.len() != new.len() {
+        return old.len().max(new.len());
+    }
+    old.iter()
+        .zip(&new)
+        .filter(|(old, new)| !is_surface_correction(old, new))
+        .count()
+}
+
+fn is_surface_correction(old: &str, new: &str) -> bool {
+    let old = old.to_lowercase();
+    let new = new.to_lowercase();
+    let letters = |text: &str| {
+        text.chars()
+            .filter(|c| !matches!(c, '\'' | '’'))
+            .collect::<Vec<_>>()
+    };
+    let a = letters(&old);
+    let b = letters(&new);
+    if a == b {
+        return true;
+    }
+    // A small change to a valid word can change its meaning. Exempt only a misspelling
+    // corrected to a dictionary word, not pairs such as "good" and "food".
+    let dictionary = FstDictionary::curated();
+    !dictionary.contains_word_str(&old) && dictionary.contains_word_str(&new) && one_typo(&a, &b)
+}
+
+/// One insertion, deletion, substitution or adjacent transposition.
+fn one_typo(a: &[char], b: &[char]) -> bool {
+    let prefix = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    match (a.len(), b.len()) {
+        (a_len, b_len) if a_len == b_len => {
+            a.is_empty()
+                || a[1..] == b[1..]
+                || (a.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..])
+        }
+        (a_len, b_len) if a_len + 1 == b_len => a == &b[1..],
+        (a_len, b_len) if a_len == b_len + 1 => &a[1..] == b,
+        _ => false,
+    }
 }
 
 /// True when the model's reason says that nothing was wrong ("No changes needed."),
@@ -213,5 +263,80 @@ mod tests {
         assert!(says_no_error("No changes needed."));
         assert!(says_no_error("The sentence is already correct."));
         assert!(!says_no_error("Plural subject takes a plural verb."));
+    }
+
+    #[test]
+    fn several_small_typos_do_not_reject_the_whole_sentence() {
+        assert_eq!(
+            check(
+                "As i tld you yusterday, ok?",
+                "As I told you yesterday, ok?"
+            ),
+            None
+        );
+        assert_eq!(check("teh smal hous", "the small house"), None);
+    }
+
+    #[test]
+    fn capitalization_and_punctuation_are_not_rewrites() {
+        assert_eq!(
+            check("i told alice yesterday", "I told Alice yesterday."),
+            None
+        );
+    }
+
+    #[test]
+    fn misspelled_negative_contractions_keep_their_meaning() {
+        for (old, new) in [
+            ("dnt", "Don't"),
+            ("dont", "don't"),
+            ("didnt", "didn’t"),
+            ("cant", "can't"),
+        ] {
+            assert_eq!(
+                check(
+                    &format!("I {old} mention it."),
+                    &format!("I {new} mention it.")
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            check(
+                "dnt mention me in the chat!",
+                "Don't mention me in the chat!"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn malformed_negation_still_cannot_be_removed() {
+        assert_eq!(
+            check("I dnt like it.", "I like it."),
+            Some(Rejection::Negation)
+        );
+        assert_eq!(
+            check("I dont like it.", "I do like it."),
+            Some(Rejection::Negation)
+        );
+    }
+
+    #[test]
+    fn real_negation_still_cannot_be_added() {
+        assert_eq!(
+            check("Mention me in the chat!", "Don't mention me in the chat!"),
+            Some(Rejection::Negation)
+        );
+    }
+
+    #[test]
+    fn real_word_changes_still_count_toward_the_ratio() {
+        assert_eq!(check("good food", "food good"), Some(Rejection::EditRatio));
+        assert_eq!(
+            check("he likes the old car", "she hates the new car"),
+            Some(Rejection::EditRatio)
+        );
+        assert!(!is_surface_correction("kitten", "sitting"));
     }
 }

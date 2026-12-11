@@ -34,7 +34,8 @@ pub struct LlmConfig {
     /// to `false`, because chat messages often have no final period.
     pub complete_sentences_only: bool,
     /// A fix is rejected when it changes more than this share of the sentence's words
-    /// (and more than one word).
+    /// (and more than one word). Case, apostrophe and small spelling corrections do not count
+    /// as rewrites for this limit.
     pub max_edit_ratio: f64,
     /// Sends a strict JSON schema (`response_format`) with each request.
     /// Off by default: with LM Studio and Gemma 4 26B-A4B, the schema lowered recall
