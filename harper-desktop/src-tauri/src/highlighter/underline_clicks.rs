@@ -19,7 +19,7 @@ const DRAG_DISTANCE: f32 = 4.0;
 /// the overlay to open the popup.
 pub fn takes_mouse(hit: HitTarget, passive_clicks: bool) -> bool {
     match hit {
-        HitTarget::Popup => true,
+        HitTarget::Popup | HitTarget::Proofreading(_) => true,
         HitTarget::Lint(_) => !passive_clicks,
         HitTarget::None => false,
     }
@@ -49,7 +49,9 @@ pub fn overlay_press(
     closes_popup: bool,
 ) -> OverlayPress {
     match hit {
-        HitTarget::Lint(index) if left_button => OverlayPress::SelectLint(index),
+        HitTarget::Lint(index) | HitTarget::Proofreading(index) if left_button => {
+            OverlayPress::SelectLint(index)
+        }
         HitTarget::None if passive_clicks && closes_popup => OverlayPress::ClosePopup,
         _ => OverlayPress::Nothing,
     }
@@ -86,7 +88,7 @@ enum PressTarget {
 
 fn press_target(view: PopupView) -> PressTarget {
     match view.hit {
-        HitTarget::Popup => PressTarget::Popup,
+        HitTarget::Popup | HitTarget::Proofreading(_) => PressTarget::Popup,
         HitTarget::Lint(index) => PressTarget::Underline {
             popup_was_open: view.popup_lint == Some(index),
         },
@@ -495,6 +497,29 @@ mod tests {
         // the popup.
         assert_eq!(
             overlay_press(HitTarget::None, true, true, false),
+            OverlayPress::Nothing
+        );
+    }
+
+    #[test]
+    fn proofreading_pencil_consumes_the_click_and_opens_only_its_preview() {
+        let hit = HitTarget::Proofreading(2);
+        for passive in [false, true] {
+            assert!(takes_mouse(hit, passive));
+            assert_eq!(
+                overlay_press(hit, true, passive, false),
+                OverlayPress::SelectLint(2)
+            );
+        }
+        assert_eq!(
+            press_target(PopupView {
+                hit,
+                popup_lint: None
+            }),
+            PressTarget::Popup
+        );
+        assert_eq!(
+            overlay_press(hit, false, true, false),
             OverlayPress::Nothing
         );
     }

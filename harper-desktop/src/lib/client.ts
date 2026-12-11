@@ -65,6 +65,8 @@ export interface LlmSettings {
 	suggestionLog: boolean;
 	/** The experiment "LLM finds all errors": Harper's rules make no lints in other apps. */
 	llmOnly: boolean;
+	/** Optional natural phrasing suggestions, included in the grammar request. */
+	proofreading: boolean;
 }
 
 export interface Integration {

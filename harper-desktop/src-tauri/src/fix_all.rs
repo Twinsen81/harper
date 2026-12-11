@@ -382,6 +382,9 @@ struct Candidate {
 impl Candidate {
     /// The fix of a lint with exactly one suggestion.
     fn single_suggestion(lint: &Lint, is_llm: bool) -> Option<Self> {
+        if harper_llm::is_proofreading(lint) {
+            return None;
+        }
         let [suggestion] = lint.suggestions.as_slice() else {
             return None;
         };

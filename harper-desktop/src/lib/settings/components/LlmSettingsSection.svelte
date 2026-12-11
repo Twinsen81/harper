@@ -106,6 +106,11 @@ function toggleLlmOnly() {
 	void save(next ? { ...next, llmOnly: !next.llmOnly } : null);
 }
 
+function toggleProofreading() {
+	const next = settingsFromInputs();
+	void save(next ? { ...next, proofreading: !next.proofreading } : null);
+}
+
 function toggleSuggestionLog() {
 	const next = settingsFromInputs();
 	void save(next ? { ...next, suggestionLog: !next.suggestionLog } : null);
@@ -169,6 +174,22 @@ async function testConnection() {
         on:click={toggleLlmOnly}
       >
         {#if settings?.llmOnly}<CheckIcon className="control-icon" />{/if}
+      </Checkbox>
+    </SettingRow>
+    <SettingRow top>
+      <strong>Suggest more natural phrasing</strong>
+      <p>
+        In other apps, suggest a change only when correct English sounds clearly awkward.
+        Uses the grammar request. An orange pencil opens a preview; grammar fixes stay separate.
+      </p>
+      <Checkbox
+        slot="control"
+        appearance="settings"
+        checked={settings?.proofreading ?? false}
+        disabled={isLoading || isSaving || !settings}
+        on:click={toggleProofreading}
+      >
+        {#if settings?.proofreading}<CheckIcon className="control-icon" />{/if}
       </Checkbox>
     </SettingRow>
   </div>

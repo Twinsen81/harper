@@ -50,6 +50,7 @@ mod tests {
         assert_eq!(value["completeSentencesOnly"], false);
         assert_eq!(value["suggestionLog"], false);
         assert_eq!(value["llmOnly"], true);
+        assert_eq!(value["proofreading"], false);
         assert!(value.get("check").is_none());
     }
 

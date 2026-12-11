@@ -63,6 +63,7 @@ mod llm_only;
 mod llm_worker;
 mod log_text;
 mod os_broker;
+mod proofreading;
 pub mod rect;
 mod suggestion_log;
 mod typing_hold;

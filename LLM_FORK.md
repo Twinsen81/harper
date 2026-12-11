@@ -114,6 +114,36 @@ Settings > General > "AI check (prototype)":
   LM Studio has loaded.
 - **Wait after typing**: the AI check starts after this time without changes. 600 ms is good.
 - **LLM finds all errors (experiment)**: on by default. See "Experiment: LLM finds all errors".
+- **Suggest more natural phrasing**: off by default. In other apps, the same request can also
+  suggest a change to correct English with a clearly unnatural phrase or awkward word order.
+  It does not aim to polish tone, formality, dialect, contractions or optional punctuation.
+
+### Optional natural phrasing
+
+Turn on "Suggest more natural phrasing" in Settings > General > AI check. Grammar keeps its
+normal underlines. An orange circle with a pencil appears after a group of sentences when a
+phrasing suggestion is available. Click the pencil to see the changed sentences in full, with
+removed and inserted words marked. Click the preview to apply it; Escape or a click outside
+closes it without changes. Grammar "Fix all" never applies optional phrasing changes.
+
+Long text is split into paragraph groups of up to three sentences, targeting at most 480
+characters. An individual long sentence stays intact. A group with a grammar error shows the
+grammar error first; the unchanged phrasing results stay in the sentence cache. Only changed
+ranges are written, preserving formatting and inline objects between them. The built-in
+editor does not have the pencil UI; this setting applies to the overlay in other apps.
+
+The model returns `kind: "natural"` in its existing grammar response. No extra request is sent
+for phrasing alone, including no second pass. Grammar corrections retain their existing
+second check. A phrasing result from that check is cached for the corrected sentence. The
+proposed natural wording is also cached as checked, preventing immediate requests for more
+variants after acceptance. The option is part of the cache key; turning it on checks text in
+the new mode once. A longer answer can take more time, even with the same request count.
+
+Phrasing suggestions use the existing protected-code, number, quote and negation checks,
+also preserve user dictionary words, and reject punctuation-only or capitalization-only
+polish. The model still makes judgment calls; these checks do not prove that a rewrite keeps
+every nuance. Suggestions and accepted changes are recorded with rule `LocalLlmProofreading`
+when the local suggestion log is on.
 
 To turn off the AI check from a suggestion, use "Turn off AI check" in its popup.
 

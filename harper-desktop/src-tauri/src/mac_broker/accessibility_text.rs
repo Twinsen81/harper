@@ -203,7 +203,16 @@ impl RectCollector<'_> {
                 self.expected_rect_count
                     .set(self.expected_rect_count.get() + 1);
 
-                if let Some(rect) = bounds.rect(lint.span.start, lint.span.len()) {
+                let rect = if harper_llm::is_proofreading(&lint) {
+                    lint.span
+                        .end
+                        .checked_sub(1)
+                        .and_then(|last| bounds.rect(last, 1))
+                        .map(crate::proofreading::badge_rect)
+                } else {
+                    bounds.rect(lint.span.start, lint.span.len())
+                };
+                if let Some(rect) = rect {
                     let target = target.clone();
                     let source_text = string.clone();
                     let suggestion_source_text = string.clone();

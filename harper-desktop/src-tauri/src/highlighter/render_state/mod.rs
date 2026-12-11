@@ -35,6 +35,8 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitTarget {
     Lint(usize),
+    /// A button, which consumes its click instead of moving the underlying editor's caret.
+    Proofreading(usize),
     Popup,
     None,
 }
@@ -126,6 +128,8 @@ struct FixAllPreview {
     live: Option<PendingLlmOnlyPreview>,
     /// LLM-only mode: the actions for the clicked underline. `None` in a "Fix all" preview.
     actions: Option<PopupActions>,
+    /// Optional phrasing preview, applied independently of grammar corrections.
+    proofreading: Option<harper_core::linting::Lint>,
 }
 
 impl RenderState {
@@ -335,6 +339,14 @@ impl RenderState {
     /// Without the LLM-only mode, without a writer, or without anything to fix, the popup shows
     /// the lint cards as before.
     fn start_llm_only_preview(&mut self, index: usize) {
+        if self
+            .lints()
+            .get(index)
+            .is_some_and(|lint| harper_llm::is_proofreading(&lint.lint))
+        {
+            self.start_proofreading_preview(index);
+            return;
+        }
         if !self.is_llm_only() {
             return;
         }
@@ -378,6 +390,31 @@ impl RenderState {
             checking: first.checking,
             live: (first.checking > 0).then_some(pending),
             actions: Some(actions),
+            proofreading: None,
+        });
+        self.invalidate_popup_bounds();
+    }
+
+    fn start_proofreading_preview(&mut self, index: usize) {
+        let Some(lint) = self
+            .lints()
+            .get(index)
+            .filter(|lint| lint.fix_all_writer().is_some())
+        else {
+            return;
+        };
+        let edits = crate::proofreading::edits(&lint.source_text, &lint.lint);
+        if edits.is_empty() {
+            return;
+        }
+        self.fix_all_preview = Some(FixAllPreview {
+            sentences: preview(&lint.source_text, &edits),
+            source_text: lint.source_text.clone(),
+            edits,
+            checking: 0,
+            live: None,
+            actions: None,
+            proofreading: Some(lint.lint.clone()),
         });
         self.invalidate_popup_bounds();
     }
@@ -461,6 +498,7 @@ impl RenderState {
                 checking: 0,
                 live: None,
                 actions: None,
+                proofreading: None,
             });
             self.invalidate_popup_bounds();
             return true;
@@ -487,7 +525,10 @@ impl RenderState {
             return;
         }
         let Some(FixAllPreview {
-            source_text, edits, ..
+            source_text,
+            edits,
+            proofreading,
+            ..
         }) = self.fix_all_preview.take()
         else {
             return;
@@ -502,7 +543,21 @@ impl RenderState {
             Some(writer) => {
                 eprintln!("Fix all: writing {} edits", edits.len());
                 match writer(&edits) {
-                    Ok(()) => FixAllResult::Written(edits),
+                    Ok(()) => {
+                        if let Some(lint) = proofreading
+                            && let Some(suggestion) = lint.suggestions.first().cloned()
+                        {
+                            (self.report_action)(&UserAction::Applied {
+                                rule_name: harper_llm::PROOFREADING_ORIGIN_TAG.to_owned(),
+                                lint,
+                                source_text,
+                                suggestion,
+                            });
+                            self.close_popup();
+                            return;
+                        }
+                        FixAllResult::Written(edits)
+                    }
                     Err(error) => FixAllResult::WriteFailed { edits, error },
                 }
             }
@@ -522,6 +577,9 @@ impl RenderState {
     /// PROTOTYPE: closes the "Fix all" preview, if one is open, without writing.
     fn cancel_fix_all_preview(&mut self) {
         if let Some(preview) = self.fix_all_preview.take() {
+            if preview.proofreading.is_some() {
+                return;
+            }
             eprintln!("Fix all: the preview is closed, nothing is written");
             (self.report_action)(&UserAction::FixAll {
                 source_text: preview.source_text,
@@ -633,7 +691,13 @@ impl RenderState {
             .position(|positioned_lint| {
                 rect_bounds(&positioned_lint.rect.with_friendly_padding()).contains(pos)
             })
-            .map_or(HitTarget::None, HitTarget::Lint)
+            .map_or(HitTarget::None, |index| {
+                if harper_llm::is_proofreading(&self.lints()[index].lint) {
+                    HitTarget::Proofreading(index)
+                } else {
+                    HitTarget::Lint(index)
+                }
+            })
     }
 
     /// Invalidates native hit regions before changed geometry is painted.
@@ -1953,6 +2017,93 @@ mod tests {
         Rc::new(RefCell::new(
             [LlmOnlyEdits { edits, checking }].into_iter().collect(),
         ))
+    }
+
+    #[test]
+    fn proofreading_pencil_opens_an_independent_preview_and_writes_only_changed_words() {
+        let writes = Writes::default();
+        let written = writes.clone();
+        let reported = Reported::default();
+        let lint = ActionableLint::new(
+            Rect::new(300.0, 100.0, 16.0, 16.0),
+            harper_llm::PROOFREADING_ORIGIN_TAG.to_owned(),
+            Lint {
+                span: Span::new(0, 14),
+                message: "[Proofread] Natural collocation.".to_owned(),
+                suggestions: vec![Suggestion::ReplaceWith("I took a photo.".chars().collect())],
+                ..Lint::default()
+            },
+            "I did a photo.".to_owned(),
+            |_| panic!("a rewrite must use minimal range edits"),
+        )
+        .with_fix_all_writer(Rc::new(move |edits| {
+            written.borrow_mut().push(edits.to_vec());
+            Ok(())
+        }));
+        // The pencil also works when the LLM-only grammar experiment is off.
+        let mut state = llm_only_state(
+            vec![lint],
+            false,
+            &Updates::default(),
+            &Words::default(),
+            &reported,
+        );
+        assert_eq!(
+            state.hit_target_at_pos(egui::pos2(308.0, 108.0)),
+            HitTarget::Proofreading(0)
+        );
+        state.set_highlighted_lint(Some(0));
+        let preview = state.fix_all_preview.as_ref().unwrap();
+        assert!(preview.proofreading.is_some());
+        assert!(preview.actions.is_none());
+        assert!(writes.borrow().is_empty());
+        state.run_preview_action(0, PreviewAction::Apply);
+        assert_eq!(writes.borrow().len(), 1);
+        assert_eq!(
+            writes.borrow()[0][0].parts[0],
+            crate::fix_all::TextEdit {
+                span: Span::new(2, 5),
+                text: "took".to_owned()
+            }
+        );
+        assert!(
+            matches!(&reported.borrow()[0], UserAction::Applied { rule_name, .. } if rule_name == harper_llm::PROOFREADING_ORIGIN_TAG)
+        );
+        assert!(!state.has_popup());
+    }
+
+    #[test]
+    fn proofreading_preview_closes_without_writing_after_a_text_change() {
+        let writes = Writes::default();
+        let written = writes.clone();
+        let lint = ActionableLint::new(
+            Rect::new(300.0, 100.0, 16.0, 16.0),
+            harper_llm::PROOFREADING_ORIGIN_TAG.to_owned(),
+            Lint {
+                span: Span::new(0, 14),
+                message: "[Proofread] Natural collocation.".to_owned(),
+                suggestions: vec![Suggestion::ReplaceWith("I took a photo.".chars().collect())],
+                ..Lint::default()
+            },
+            "I did a photo.".to_owned(),
+            |_| {},
+        )
+        .with_fix_all_writer(Rc::new(move |edits| {
+            written.borrow_mut().push(edits.to_vec());
+            Ok(())
+        }));
+        let mut state = llm_only_state(
+            vec![lint],
+            false,
+            &Updates::default(),
+            &Words::default(),
+            &Reported::default(),
+        );
+        state.set_highlighted_lint(Some(0));
+        state.set_lints(Vec::new());
+        state.apply_fix_all_preview();
+        assert!(writes.borrow().is_empty());
+        assert!(!state.has_popup());
     }
 
     #[test]

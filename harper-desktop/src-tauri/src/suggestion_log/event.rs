@@ -22,7 +22,7 @@ pub enum Source {
 
 impl Source {
     pub fn of_rule(rule: &str) -> Self {
-        if rule == LLM_ORIGIN_TAG {
+        if rule == LLM_ORIGIN_TAG || rule == harper_llm::PROOFREADING_ORIGIN_TAG {
             Self::Llm
         } else {
             Self::Harper

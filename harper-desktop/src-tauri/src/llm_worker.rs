@@ -217,6 +217,8 @@ impl LlmWorker {
             let mut lints = lookup.lints;
             let before_ignored = lints.len();
             ignored_lints.remove_ignored(&mut lints, &document);
+            let ignored_count = before_ignored - lints.len();
+            let lints = crate::proofreading::group_lints(&document, lints);
             if let Some(log) = &self.log {
                 log.trace("worker_lookup", || json!({
                     "text_id": text_id(text), "text_chars": text.chars().count(), "text_bytes": text.len(),
@@ -226,7 +228,8 @@ impl LlmWorker {
                     "llm_only": settings.llm_only, "complete_sentences_only": settings.check.complete_sentences_only,
                     "min_words": settings.check.min_words, "missing_sentences": lookup.missing.len(),
                     "short_sentences_skipped": lookup.missing.iter().filter(|s| s.chars().count() < MIN_SENTENCE_CHARS).count(),
-                    "lints": lints.len(), "ignored_lints": before_ignored - lints.len(),
+                    "lints": lints.len(), "ignored_lints": ignored_count,
+                    "proofreading": settings.check.proofreading,
                 }));
             }
 
@@ -397,6 +400,8 @@ pub fn merge_llm_lints(
     organized_lints: &mut BTreeMap<String, Vec<Lint>>,
     llm_lints: Vec<Lint>,
 ) -> Vec<Lint> {
+    let (phrasing, llm_lints): (Vec<_>, Vec<_>) =
+        llm_lints.into_iter().partition(harper_llm::is_proofreading);
     let (kept, hidden): (Vec<Lint>, Vec<Lint>) = llm_lints.into_iter().partition(|llm_lint| {
         !organized_lints
             .values()
@@ -406,6 +411,18 @@ pub fn merge_llm_lints(
 
     if !kept.is_empty() {
         organized_lints.insert(LLM_ORIGIN_TAG.to_owned(), kept);
+    }
+    let phrasing: Vec<_> = phrasing
+        .into_iter()
+        .filter(|suggestion| {
+            !organized_lints
+                .values()
+                .flatten()
+                .any(|lint| lint.span.overlaps_with(suggestion.span))
+        })
+        .collect();
+    if !phrasing.is_empty() {
+        organized_lints.insert(harper_llm::PROOFREADING_ORIGIN_TAG.to_owned(), phrasing);
     }
     hidden
 }
@@ -483,13 +500,12 @@ impl EditorLlmCheck {
         }
 
         // Same document as the highlighter, so that the context hashes of ignored lints match.
-        let lints = worker.lints(
-            &config.llm_settings(),
-            config.dialect,
-            text,
-            &ignored,
-            || Document::new_markdown_default(text, &config.create_dictionary()),
-        );
+        // The pencil marker is an overlay feature. The built-in web editor has no marker UI.
+        let mut settings = config.llm_settings();
+        settings.check.proofreading = false;
+        let lints = worker.lints(&settings, config.dialect, text, &ignored, || {
+            Document::new_markdown_default(text, &config.create_dictionary())
+        });
 
         let source: Vec<char> = text.chars().collect();
         lints
