@@ -3,15 +3,14 @@
 //! it without changes (see `RenderState::dismiss_popup`).
 //!
 //! The card takes the place of both popup cards. It is anchored like the list card. Long
-//! previews scroll; the title and the actions of the LLM-only mode stay visible.
+//! previews scroll; the actions of the LLM-only mode stay visible.
 
 use std::sync::Arc;
 
 use super::palette::PopupPalette;
 use super::popup_layout::popup_layout;
 use super::render_lint_card::{
-    BORDER_WIDTH, ButtonContent, CARD_HEIGHT, DIVIDER_WIDTH, card_frame, flyout_button, paint_text,
-    single_line_galley,
+    BORDER_WIDTH, ButtonContent, CARD_HEIGHT, DIVIDER_WIDTH, card_frame, flyout_button,
 };
 use crate::fix_all::PreviewPart;
 use crate::rect::Rect;
@@ -19,12 +18,10 @@ use crate::rect::Rect;
 const PREVIEW_WIDTH: f32 = 340.0;
 const PREVIEW_CARD_WIDTH: f32 = PREVIEW_WIDTH + 2.0 * BORDER_WIDTH;
 const PADDING: f32 = 10.0;
-const TITLE_HEIGHT: f32 = 30.0;
 const SENTENCE_GAP: f32 = 8.0;
 const SENTENCE_FONT_SIZE: f32 = 13.0;
-/// The height of the card without the sentences: the borders, the title, the divider below
-/// it, and the space above and below the sentences.
-const FIXED_HEIGHT: f32 = 2.0 * BORDER_WIDTH + TITLE_HEIGHT + DIVIDER_WIDTH + 2.0 * PADDING;
+/// The borders and the space above and below the sentences.
+const FIXED_HEIGHT: f32 = 2.0 * BORDER_WIDTH + 2.0 * PADDING;
 /// The space around the sentences that a hover marks as clickable.
 const HOVER_MARGIN: f32 = 4.0;
 
@@ -210,8 +207,6 @@ pub fn render_fix_all_preview(
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                     ui.set_width(PREVIEW_WIDTH);
 
-                    render_title(ui, palette, layout.can_apply());
-                    divider(ui, palette);
                     let apply = render_sentences(
                         ui,
                         layout,
@@ -231,30 +226,6 @@ pub fn render_fix_all_preview(
         });
 
     (response.inner, response.response.rect)
-}
-
-/// The title. While the sentences can be applied, it tells how.
-fn title(can_apply: bool) -> &'static str {
-    if can_apply {
-        "Fix all: click the text to apply"
-    } else {
-        "Fix all"
-    }
-}
-
-fn render_title(ui: &mut egui::Ui, palette: &PopupPalette, can_apply: bool) {
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(PREVIEW_WIDTH, TITLE_HEIGHT),
-        egui::Sense::hover(),
-    );
-    let label = single_line_galley(ui, title(can_apply), 13.0, PREVIEW_WIDTH - 2.0 * PADDING);
-    paint_text(
-        ui.painter(),
-        rect.left() + PADDING,
-        rect.center().y,
-        label,
-        palette.text,
-    );
 }
 
 fn divider(ui: &mut egui::Ui, palette: &PopupPalette) {
@@ -470,12 +441,6 @@ mod tests {
             checking.card_height() + DIVIDER_WIDTH + ACTIONS_ROW_HEIGHT
         );
         assert_eq!(llm_only_layout_of(1, None, None, None).card_height(), plain);
-    }
-
-    #[test]
-    fn the_title_tells_how_to_apply_only_when_the_sentences_can_be_applied() {
-        assert_eq!(title(true), "Fix all: click the text to apply");
-        assert_eq!(title(false), "Fix all");
     }
 
     #[test]

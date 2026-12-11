@@ -1544,12 +1544,12 @@ mod tests {
 
     /// A point on the first line of the sentences of the preview card at `card`.
     fn previewed_text(card: egui::Rect) -> egui::Pos2 {
-        card.left_top() + egui::vec2(60.0, 50.0)
+        card.left_top() + egui::vec2(60.0, 15.0)
     }
 
-    /// A point on the title of the preview card at `card`.
-    fn preview_title(card: egui::Rect) -> egui::Pos2 {
-        card.left_top() + egui::vec2(60.0, 15.0)
+    /// The frame above the clickable preview text.
+    fn preview_border(card: egui::Rect) -> egui::Pos2 {
+        card.left_top() + egui::vec2(60.0, 1.0)
     }
 
     #[test]
@@ -1581,13 +1581,13 @@ mod tests {
     }
 
     #[test]
-    fn click_on_the_title_of_the_preview_does_nothing() {
+    fn click_on_the_border_of_the_preview_does_nothing() {
         let context = egui::Context::default();
         let writes = Writes::default();
         let mut state = painted_preview(&context, &writes);
         let card = state.popup_layout().unwrap().list;
 
-        click_at(&mut state, &context, preview_title(card));
+        click_at(&mut state, &context, preview_border(card));
 
         assert!(writes.borrow().is_empty());
         assert!(state.has_popup());
