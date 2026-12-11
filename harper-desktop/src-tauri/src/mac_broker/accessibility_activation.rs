@@ -28,6 +28,16 @@ pub const ACCESSIBILITY_ACTIVATION_SLOW_VERIFICATION_RETRY_INTERVAL: Duration =
 pub const ACCESSIBILITY_ACTIVATION_FAST_VERIFICATION_ATTEMPTS: u8 = 20;
 pub const CHROMIUM_ACCESSIBILITY_SETTLE_DURATION: Duration = Duration::from_secs(3);
 
+/// A process that already supplied valid text geometry does not need the startup delay
+/// again after each app switch. Actual reads still validate the current text and geometry.
+pub fn activation_settle_duration(verified: bool) -> Duration {
+    if verified {
+        Duration::ZERO
+    } else {
+        CHROMIUM_ACCESSIBILITY_SETTLE_DURATION
+    }
+}
+
 /// Tracks an app accessibility activation attempt and any AX value Harper should restore later.
 #[derive(Debug, Clone)]
 pub struct AccessibilityActivationState {
@@ -286,6 +296,11 @@ mod tests {
             CHROMIUM_ACCESSIBILITY_SETTLE_DURATION,
             Duration::from_secs(3)
         );
+        assert_eq!(
+            activation_settle_duration(false),
+            CHROMIUM_ACCESSIBILITY_SETTLE_DURATION
+        );
+        assert_eq!(activation_settle_duration(true), Duration::ZERO);
     }
 
     #[test]

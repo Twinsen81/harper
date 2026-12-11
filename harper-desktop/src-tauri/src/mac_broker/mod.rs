@@ -295,12 +295,14 @@ impl MacBroker {
         app: &AXUIElement,
     ) -> bool {
         let now = Instant::now();
-        let settle_duration = accessibility_activation::CHROMIUM_ACCESSIBILITY_SETTLE_DURATION;
+        let verified = self.verified_processes.contains(pid, bundle_id);
+        let settle_duration = accessibility_activation::activation_settle_duration(verified);
 
         match set_enhanced_user_interface_preserving_previous(app, true) {
             Ok(enhanced_user_interface_restore_value) => {
                 eprintln!(
-                    "Requested AXEnhancedUserInterface for {bundle_id} pid {pid}; waiting for Chromium debounce"
+                    "Requested accessibility for {bundle_id} pid {pid}; verified {verified}, settling for {} ms",
+                    settle_duration.as_millis()
                 );
                 self.accessibility_activation = Some(AccessibilityActivationState {
                     pid,

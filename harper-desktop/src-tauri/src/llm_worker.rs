@@ -36,7 +36,7 @@ const RETRY_DELAY: Duration = Duration::from_secs(10);
 /// "Fix all" waits at most this time for the LLM. After it, the LLM counts as not available.
 const FIX_ALL_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// When more texts than this are kept, the old ones are removed.
+/// Maximum number of recent text states. Only the least recently used entry is evicted.
 ///
 /// Limit: the editor window sends each visible paragraph as its own text. With more than
 /// this number of visible non-empty paragraphs, the texts are removed on each lint run, so
@@ -73,6 +73,7 @@ pub struct FixAllCheck {
 struct TextState {
     /// When the highlighter first saw this exact text. The text is "idle" after `idle_ms`.
     first_seen: Instant,
+    last_used: Instant,
     key: Option<LookupKey>,
     lints: Vec<Lint>,
     /// Sentences that are not in the cache and were not sent yet.
@@ -162,13 +163,20 @@ impl LlmWorker {
         }
 
         if self.texts.len() >= MAX_TEXTS && !self.texts.contains_key(text) {
-            if let Some(log) = &self.log {
-                log.trace(
-                    "worker_text_cache_cleared",
-                    || json!({"entries": self.texts.len()}),
-                );
+            let oldest = self
+                .texts
+                .iter()
+                .min_by_key(|(_, state)| state.last_used)
+                .map(|(key, _)| key.clone());
+            if let Some(oldest) = oldest {
+                self.texts.remove(&oldest);
+                if let Some(log) = &self.log {
+                    log.trace(
+                        "worker_text_cache_evicted",
+                        || json!({"text_id": text_id(&oldest), "entries": self.texts.len()}),
+                    );
+                }
             }
-            self.texts.clear();
         }
 
         let key = LookupKey {
@@ -191,11 +199,13 @@ impl LlmWorker {
                 .entry(text.to_owned())
                 .or_insert_with(|| TextState {
                     first_seen: Instant::now(),
+                    last_used: Instant::now(),
                     key: None,
                     lints: Vec::new(),
                     missing: Vec::new(),
                 }),
         };
+        state.last_used = Instant::now();
 
         if state.key.as_ref() != Some(&key) {
             let started = Instant::now();
@@ -690,6 +700,114 @@ mod tests {
         );
 
         assert!(worker.texts[text].missing.is_empty());
+    }
+
+    #[test]
+    fn busy_editing_evicts_one_old_text_and_keeps_recent_fields() {
+        let mut worker = LlmWorker::new();
+        let settings = enabled_settings();
+        let texts: Vec<_> = (0..MAX_TEXTS + 1)
+            .map(|i| format!("Sentence number {i} is here."))
+            .collect();
+        for text in &texts[..MAX_TEXTS] {
+            worker.lints(
+                &settings,
+                Dialect::American,
+                text,
+                &IgnoredLints::new(),
+                || Document::new_markdown_default_curated(text),
+            );
+        }
+        worker.lints(
+            &settings,
+            Dialect::American,
+            &texts[0],
+            &IgnoredLints::new(),
+            || panic!("recent field should reuse its lookup"),
+        );
+        let new = &texts[MAX_TEXTS];
+        worker.lints(
+            &settings,
+            Dialect::American,
+            new,
+            &IgnoredLints::new(),
+            || Document::new_markdown_default_curated(new),
+        );
+        assert_eq!(worker.texts.len(), MAX_TEXTS);
+        assert!(worker.texts.contains_key(&texts[0]));
+        assert!(!worker.texts.contains_key(&texts[1]));
+        assert!(worker.texts.contains_key(new));
+    }
+
+    #[test]
+    fn formatting_only_reads_and_returning_to_a_field_reuse_the_llm_result() {
+        let text = "Yesterday we go to the office.";
+        let (endpoint, requests) = mock_server("Yesterday we went to the office.");
+        let mut settings = enabled_settings();
+        settings.check.endpoint = endpoint;
+        settings.check.second_pass = false;
+        let mut worker = LlmWorker::new();
+        worker.check_now(&settings, Dialect::American, vec![text.to_owned()]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.checker.generation() == 0 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lints = worker.lints(
+            &settings,
+            Dialect::American,
+            text,
+            &IgnoredLints::new(),
+            || Document::new_markdown_default_curated(text),
+        );
+        assert_eq!(lints.len(), 1);
+        // Bold/italic changes in a native rich editor leave AXValue's plain text unchanged.
+        for _ in 0..5 {
+            assert_eq!(
+                worker.lints(
+                    &settings,
+                    Dialect::American,
+                    text,
+                    &IgnoredLints::new(),
+                    || panic!("formatting should not rebuild the document")
+                ),
+                lints
+            );
+        }
+        let other = "An unrelated draft in another app.";
+        worker.lints(
+            &settings,
+            Dialect::American,
+            other,
+            &IgnoredLints::new(),
+            || Document::new_markdown_default_curated(other),
+        );
+        assert_eq!(
+            worker.lints(
+                &settings,
+                Dialect::American,
+                text,
+                &IgnoredLints::new(),
+                || panic!("return should use the existing result")
+            ),
+            lints
+        );
+        let padded = format!("\n\n  {text}\n\n");
+        let moved = worker.lints(
+            &settings,
+            Dialect::American,
+            &padded,
+            &IgnoredLints::new(),
+            || Document::new_markdown_default_curated(&padded),
+        );
+        assert_eq!(moved.len(), 1);
+        assert_eq!(
+            moved[0]
+                .span
+                .get_content_string(&padded.chars().collect::<Vec<_>>()),
+            "go"
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
     /// Reads one HTTP request (headers and body).
