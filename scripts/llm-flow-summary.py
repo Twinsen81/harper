@@ -40,6 +40,7 @@ def summarize(events, app_filter=""):
     current_fields, text_fields = {}, {}
     requests = {}
     field_samples = []
+    resource_samples = []
     rejected = Counter()
     cache = Counter()
     dropped = defaultdict(int)
@@ -75,6 +76,8 @@ def summarize(events, app_filter=""):
             request["stage"] = stage
             if stage == "request_queued":
                 request["input_chars"] = sum(len(message.get("content", "")) for message in data.get("body", {}).get("messages", []) if isinstance(message.get("content"), str))
+        elif stage == "resource_sample":
+            resource_samples.append(data)
         elif stage == "field_metrics":
             field_samples.append(data)
         elif stage == "field_lints" and data.get("lints") and len(data.get("rectangles", [])) < len(data["lints"]):
@@ -119,12 +122,34 @@ def summarize(events, app_filter=""):
     def distribution(values):
         return {"count": len(values), "p50_ms": statistics.median(values) if values else 0, "p95_ms": percentile(values, .95), "max_ms": max(values, default=0)}
 
+    resource_groups = {}
+    for name in ("harper", "lm_studio"):
+        periods = {}
+        for active in (False, True):
+            samples = [group for sample in resource_samples if bool(sample.get("request_window")) == active for group in sample.get("groups", []) if group.get("group") == name]
+            cpu = [group["cpu_percent"] for group in samples if group.get("processes", 0) > 0 and group.get("cpu_samples") == group["processes"]]
+            memory = [group["footprint_bytes"] for group in samples if group.get("processes", 0) > 0 and group.get("memory_samples") == group["processes"]]
+            periods["request_windows" if active else "idle_windows"] = {
+                "samples": len(samples), "cpu_samples": len(cpu),
+                "cpu_mean_percent_one_core": statistics.mean(cpu) if cpu else None,
+                "cpu_p95_percent_one_core": percentile(cpu, .95) if cpu else None,
+                "cpu_max_percent_one_core": max(cpu, default=None),
+                "footprint_peak_bytes": max(memory, default=None),
+            }
+        resource_groups[name] = periods
+    resources = {
+        "samples": len(resource_samples), "groups": resource_groups,
+        "memory_pressure_levels": dict(Counter(str(sample.get("system", {}).get("memory_pressure_level", "unknown")) for sample in resource_samples)),
+        "swap_peak_bytes": max((sample.get("system", {}).get("swap_used_bytes") or 0 for sample in resource_samples), default=0),
+        "sampling_cost": distribution([sample["sampling_us"] / 1000 for sample in resource_samples if "sampling_us" in sample]),
+    }
+
     return {
         "scope": app_filter or "all apps", "global_stages": dict(stages),
         "requests": len(selected), "failed_requests": sum(r["stage"] == "request_failed" or (r.get("status") or 0) >= 400 for r in selected),
         "queue": distribution([r["queue_us"] / 1000 for r in selected if "queue_us" in r]),
         "http": distribution([r["duration_us"] / 1000 for r in selected if "duration_us" in r]),
-        "cache_all_apps": dict(cache),
+        "cache_all_apps": dict(cache), "resources_all_apps": resources,
         "request_passes": dict(Counter(r.get("pass", "unknown") for r in selected)),
         "tokens": {name: sum((r.get("usage") or {}).get(name, 0) for r in selected) for name in ("prompt_tokens", "completion_tokens")},
         "rejections_all_apps": dict(rejected), "dropped_records_all_apps": sum(dropped.values()),
@@ -156,10 +181,22 @@ def main(argv=None):
         timing = report[name]
         print(f"{name}: p50 {timing['p50_ms']:.1f} ms; p95 {timing['p95_ms']:.1f} ms; max {timing['max_ms']:.1f} ms")
     print(f"Request passes: {report['request_passes']}; tokens: {report['tokens']}")
-    print(f"Sentence cache (all apps): {report['cache_all_apps']}; text cache clears: {report['global_stages'].get('worker_text_cache_cleared', 0)}")
+    print(f"Sentence cache (all apps): {report['cache_all_apps']}; text cache clears: {report['global_stages'].get('worker_text_cache_cleared', 0)}; individual evictions: {report['global_stages'].get('worker_text_cache_evicted', 0)}")
     print(f"Batches whose field changed before completion: {report['batches_with_newer_field_text']} (results can still be reused)")
     print(f"Missing geometry states: {report['states_with_missing_geometry']}")
     print(f"Guard rejections (all apps): {report['rejections_all_apps']}; dropped records (all apps): {report['dropped_records_all_apps']}")
+    resources = report["resources_all_apps"]
+    print(f"Resources (all apps): {resources['samples']} samples; memory pressure levels {resources['memory_pressure_levels']}; swap peak {resources['swap_peak_bytes'] / 2**30:.2f} GiB")
+    for group, periods in resources["groups"].items():
+        for period, stats in periods.items():
+            if not stats["samples"]:
+                continue
+            cpu = stats["cpu_mean_percent_one_core"]
+            peak = stats["footprint_peak_bytes"]
+            cpu_text = f"{cpu:.2f}% of one core" if cpu is not None else "unavailable (first sample or partial process data)"
+            memory_text = f"{peak / 2**30:.2f} GiB footprint" if peak is not None else "unavailable"
+            print(f"  {group} / {period}: {cpu_text}; peak {memory_text}")
+    print(f"Sampler cost p95: {resources['sampling_cost']['p95_ms']:.2f} ms per five-second sample")
     for app, stats in sorted(report["apps"].items()):
         print(f"{app}: {stats['polls']} sampled polls; longest text {stats['max_chars']} chars")
         print("  " + "; ".join(f"{phase}: mean {stats[f'mean_{phase}_ms']:.2f} ms, max {stats[f'max_{phase}_ms']:.2f} ms" for phase in ("read", "lint", "bounds")))

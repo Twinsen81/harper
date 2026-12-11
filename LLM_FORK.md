@@ -254,7 +254,7 @@ geometry and fallback static-text node counts. This helps diagnose long formatte
 where text can be read but an underline cannot be placed.
 
 `worker_lookup`, `worker_scheduled` and `worker_batch_*` record document construction,
-debounce age, skipped short sentences, background waits and text-cache clears. Batch
+debounce age, skipped short sentences, background waits and individual text-cache evictions. Batch
 `job_age_us` includes earlier batches of the same job; request `queue_us` measures only the
 wait for the model request slot.
 `cache_lookup` and `cache_store` record cache hits, misses and generations.
@@ -281,6 +281,40 @@ App filtering applies to attributed requests and field metrics; global processin
 statistics are labeled separately. Requests with no captured source field, including warm-up
 or external checks, are attributed to `unknown`. A batch whose field changed before completion
 is a candidate for investigation; unchanged sentences can still reuse its results.
+
+### Resource samples and reuse
+
+While the suggestion log is on, a macOS background thread records `resource_sample` every
+five seconds, also while no field is being edited. Turning the log off stops sampling.
+The sampler records its own collection cost and keeps no strong reference to the logger
+between samples.
+
+Samples group the installed Harper app and highlighter separately from LM Studio and its
+model-worker processes. CPU is the change in process CPU time over the sample interval:
+100% means one full CPU core, so multithreaded work can exceed 100%. A host-normalized value
+is also recorded. The first sample has no CPU baseline and is not included in CPU averages.
+Resident memory and physical footprint use
+[Apple's `proc_pid_rusage` fields](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/resource.h).
+Footprint, resident bytes, process identities, memory pressure, swap usage, load averages
+and core count are saved. Process arguments and environment variables are not read.
+
+Request ids and counters mark intervals that overlap an observed Harper request, including
+short requests that finish between samples. These are correlations: LM Studio may also
+serve other clients. System pressure and swap include every app on the Mac. GPU utilization
+is not sampled. The summary compares request and idle windows globally, even with `--app`.
+The five-second measurements can miss brief memory peaks.
+
+LLM results are already cached by sentence, model, dialect, prompt version and dictionary
+context, across apps. Native bold or italic changes that leave the plain text unchanged do
+not send another request. Leading or trailing whitespace that leaves the extracted sentence
+unchanged also reuses its result; lint positions are mapped to the current document. Changes
+to sentence structure, protected code or checked words can require a new check.
+
+Recent document lookups keep 64 text states and evict one least-recently-used entry when
+full. Losing a document lookup does not discard the shared 5,000-entry sentence-result cache.
+Returning to a process whose Accessibility activation was verified skips the initial
+three-second settling delay. The broker still reads the current field and checks current
+geometry; it does not reuse old screen coordinates or assume that a draft stayed unchanged.
 
 ## Update
 

@@ -11,6 +11,8 @@
 mod cleanup;
 mod event;
 mod flow;
+#[cfg(target_os = "macos")]
+mod resources;
 mod sentence;
 mod tracker;
 mod writer;

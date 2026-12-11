@@ -40,6 +40,10 @@ struct Shared {
     dropped_records: AtomicU64,
     next_seq: AtomicU64,
     run: String,
+    #[cfg(target_os = "macos")]
+    activity: std::sync::Mutex<super::resources::RequestActivity>,
+    #[cfg(target_os = "macos")]
+    resource_epoch: AtomicU64,
 }
 
 enum Message {
@@ -69,7 +73,10 @@ impl SuggestionLog {
             eprintln!("Suggestion log: cannot start the writer thread: {error}");
         }
 
-        Self::new(Some(sender))
+        let log = Self::new(Some(sender));
+        #[cfg(all(target_os = "macos", not(test)))]
+        log.start_resource_sampler();
+        log
     }
 
     /// A log without a folder. It writes nothing.
@@ -87,12 +94,23 @@ impl SuggestionLog {
                 dropped_records: AtomicU64::new(0),
                 next_seq: AtomicU64::new(0),
                 run: format!("{}-{:016x}", std::process::id(), fastrand::u64(..)),
+                #[cfg(target_os = "macos")]
+                activity: Default::default(),
+                #[cfg(target_os = "macos")]
+                resource_epoch: AtomicU64::new(0),
             }),
         }
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.shared.enabled.store(enabled, Ordering::Relaxed);
+        let previous = self.shared.enabled.swap(enabled, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        if previous != enabled {
+            *self.shared.activity.lock().unwrap() = Default::default();
+            self.shared.resource_epoch.fetch_add(1, Ordering::Relaxed);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = previous;
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -105,14 +123,65 @@ impl SuggestionLog {
             return None;
         }
         let seq = self.shared.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let data = data();
+        #[cfg(target_os = "macos")]
+        if matches!(
+            stage,
+            "request_queued" | "request_started" | "request_finished" | "request_failed"
+        ) {
+            self.shared.activity.lock().unwrap().observe(stage, &data);
+        }
         self.write(vec![Event::Flow {
             run: self.shared.run.clone(),
             seq,
             dropped_records: self.shared.dropped_records.load(Ordering::Relaxed),
             stage: stage.to_owned(),
-            data: data(),
+            data,
         }]);
         Some(seq)
+    }
+
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn start_resource_sampler(&self) {
+        let weak = Arc::downgrade(&self.shared);
+        let result = std::thread::Builder::new()
+            .name("resource-sampler".to_owned())
+            .spawn(move || {
+                let mut sampler = super::resources::ResourceSampler::default();
+                let mut epoch = None;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let Some(shared) = weak.upgrade() else {
+                        break;
+                    };
+                    let log = Self { shared };
+                    let current = log.shared.resource_epoch.load(Ordering::Relaxed);
+                    if !log.is_enabled() || epoch != Some(current) {
+                        sampler.reset();
+                    }
+                    epoch = Some(current);
+                    if !log.is_enabled() {
+                        continue;
+                    }
+                    let activity = log.shared.activity.lock().unwrap().clone();
+                    match sampler.sample(activity) {
+                        Ok(data) => {
+                            log.trace("resource_sample", || data);
+                        }
+                        Err(error) => {
+                            log.trace(
+                                "resource_sample_failed",
+                                || serde_json::json!({"error": error}),
+                            );
+                        }
+                    }
+                    // Only a Weak handle survives the sleep, so the sampler cannot keep the
+                    // logger or the application alive after its other owners are gone.
+                }
+            });
+        if let Err(error) = result {
+            eprintln!("Resource sampler could not start: {error}");
+        }
     }
 
     /// PROTOTYPE: sets the mode that the next records get in their `mode` field.

@@ -20,6 +20,18 @@ class FlowSummaryTests(unittest.TestCase):
         self.assertEqual(FLOW.percentile([1, 100], .95), 100)
         self.assertEqual(FLOW.percentile([], .95), 0)
 
+    def test_resource_summary_separates_request_and_idle_windows(self):
+        def sample(active, cpu, footprint, cpu_samples=1):
+            return event("resource_sample", {"request_window": active, "sampling_us": 5000,
+                "system": {"memory_pressure_level": 2, "swap_used_bytes": 1024},
+                "groups": [{"group": "lm_studio", "processes": 1, "cpu_samples": cpu_samples,
+                            "memory_samples": 1, "cpu_percent": cpu, "footprint_bytes": footprint}]})
+        result = FLOW.summarize([sample(False, 0, 100, 0), sample(False, 2, 200), sample(True, 150, 500)], "linear")["resources_all_apps"]
+        self.assertEqual(result["samples"], 3)
+        self.assertEqual(result["groups"]["lm_studio"]["idle_windows"]["cpu_mean_percent_one_core"], 2)
+        self.assertEqual(result["groups"]["lm_studio"]["request_windows"]["cpu_mean_percent_one_core"], 150)
+        self.assertEqual(result["groups"]["lm_studio"]["request_windows"]["footprint_peak_bytes"], 500)
+
     def test_requests_are_correlated_with_fields_and_newer_text(self):
         events = [
             event("field_snapshot", {"app": "com.linear", "field": 1, "text_id": "old", "text": "private draft"}),
