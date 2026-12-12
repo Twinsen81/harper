@@ -111,6 +111,11 @@ function toggleProofreading() {
 	void save(next ? { ...next, proofreading: !next.proofreading } : null);
 }
 
+function toggleAutoStartServer() {
+	const next = settingsFromInputs();
+	void save(next ? { ...next, autoStartServer: !next.autoStartServer } : null);
+}
+
 function toggleSuggestionLog() {
 	const next = settingsFromInputs();
 	void save(next ? { ...next, suggestionLog: !next.suggestionLog } : null);
@@ -174,6 +179,23 @@ async function testConnection() {
         on:click={toggleLlmOnly}
       >
         {#if settings?.llmOnly}<CheckIcon className="control-icon" />{/if}
+      </Checkbox>
+    </SettingRow>
+    <SettingRow top>
+      <strong>Start LM Studio server automatically</strong>
+      <p>
+        Starts the local server when Harper starts or you enable the AI check.
+        Works even when LM Studio's own automatic server startup is off.
+        Applies to the local LM Studio endpoint on port 1234.
+      </p>
+      <Checkbox
+        slot="control"
+        appearance="settings"
+        checked={settings?.autoStartServer ?? true}
+        disabled={isLoading || isSaving || !settings}
+        on:click={toggleAutoStartServer}
+      >
+        {#if settings?.autoStartServer}<CheckIcon className="control-icon" />{/if}
       </Checkbox>
     </SettingRow>
     <SettingRow top>

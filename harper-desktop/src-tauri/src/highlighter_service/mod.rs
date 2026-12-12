@@ -1,6 +1,6 @@
 mod highlighter_process;
 mod highlighter_worker;
-mod log_file;
+pub mod log_file;
 mod restart_policy;
 
 use crate::config::Config;

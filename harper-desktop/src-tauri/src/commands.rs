@@ -194,9 +194,10 @@ async fn get_llm_settings(config: State<'_, Arc<Mutex<Config>>>) -> Result<LlmSe
 }
 
 #[tauri::command]
-async fn set_llm_settings(
+async fn set_llm_settings<R: Runtime>(
     settings: LlmSettings,
     config: State<'_, Arc<Mutex<Config>>>,
+    app: tauri::AppHandle<R>,
 ) -> Result<(), String> {
     let mut config = config.lock().await;
     let previous = std::mem::replace(&mut config.llm, settings);
@@ -206,6 +207,13 @@ async fn set_llm_settings(
         return Err(error.to_string());
     }
 
+    let prepare = crate::llm_server::needs_preparation(&previous, &config.llm);
+    let settings = config.llm.clone();
+    drop(config);
+    if prepare {
+        let runtime = app.state::<tokio::runtime::Runtime>();
+        crate::warm_up_llm(&settings, runtime.handle());
+    }
     Ok(())
 }
 
@@ -219,6 +227,10 @@ async fn test_llm_connection(
     const SENTENCE: &str = "Yesterday we go to the office and fix the build.";
 
     let dialect = config.lock().await.dialect;
+    // A manual connection test may prepare the server without enabling the AI check.
+    let mut startup = settings.clone();
+    startup.check.enabled = true;
+    crate::llm_server::ensure(&startup).await?;
     let checker = harper_llm::LlmChecker::default();
     let started = std::time::Instant::now();
     let outcomes = checker

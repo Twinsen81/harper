@@ -20,6 +20,9 @@ pub struct LlmSettings {
     /// LLM check is on and reachable, Harper's rules make no lints in the highlighter. An old
     /// config without this field gets `true`.
     pub llm_only: bool,
+    /// Start LM Studio's server for the default local endpoint before warming the model.
+    /// Missing fields in older settings keep this on.
+    pub auto_start_server: bool,
 }
 
 impl Default for LlmSettings {
@@ -33,6 +36,7 @@ impl Default for LlmSettings {
             idle_ms: 1500,
             suggestion_log: false,
             llm_only: true,
+            auto_start_server: true,
         }
     }
 }
@@ -51,6 +55,7 @@ mod tests {
         assert_eq!(value["suggestionLog"], false);
         assert_eq!(value["llmOnly"], true);
         assert_eq!(value["proofreading"], false);
+        assert_eq!(value["autoStartServer"], true);
         assert!(value.get("check").is_none());
     }
 
@@ -62,6 +67,7 @@ mod tests {
         settings.idle_ms = 900;
         settings.suggestion_log = true;
         settings.llm_only = false;
+        settings.auto_start_server = false;
 
         let serialized = serde_json::to_string(&settings).unwrap();
 
@@ -85,6 +91,15 @@ mod tests {
             serde_json::from_str("{\"enabled\": true, \"suggestionLog\": true}").unwrap();
 
         assert!(settings.llm_only);
+    }
+
+    #[test]
+    fn existing_settings_get_server_startup_on_but_explicit_off_is_kept() {
+        let old: LlmSettings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        assert!(old.auto_start_server);
+        let off: LlmSettings =
+            serde_json::from_str(r#"{"enabled":true,"autoStartServer":false}"#).unwrap();
+        assert!(!off.auto_start_server);
     }
 
     #[test]

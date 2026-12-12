@@ -67,6 +67,8 @@ export interface LlmSettings {
 	llmOnly: boolean;
 	/** Optional natural phrasing suggestions, included in the grammar request. */
 	proofreading: boolean;
+	/** Start the local LM Studio server before preparing the model. */
+	autoStartServer: boolean;
 }
 
 export interface Integration {

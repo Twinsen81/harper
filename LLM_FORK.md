@@ -100,11 +100,29 @@ request again every 3 seconds, for up to 90 seconds. If the warm-up fails, Harpe
 "Troubleshooting"). The AI check still works: the first check then loads the model.
 Harper does not warm up the model again after the Mac wakes from sleep (not implemented yet).
 
+Automatic server startup is on by default, including for settings saved before the option
+existed. With the AI check on, Harper first checks whether the default local endpoint is
+listening. If it is not, Harper runs `lms server start --port 1234 --bind 127.0.0.1` in the
+background, then performs the existing warm-up. The CLI can wake LM Studio when it is not
+running. It is found under `~/.lmstudio/bin` or on the executable search path, so starting
+Harper from the Dock does not require your shell configuration. LM Studio's own
+`autoStartOnLaunch` preference can remain off.
+
+This also runs when the AI check or the startup option is enabled in Settings, and before
+"Test the connection". Saving unrelated preferences does not send another warm-up. It
+manages only `http://localhost:1234/v1/chat/completions` and its `127.0.0.1` equivalent;
+remote servers, other ports and proxy URLs are left alone. It does not change LM Studio's
+settings, install models, or stop an existing server when Harper quits or the option is
+turned off. It is a startup action, not a continuous server watchdog. Startup failures and
+warm-up results are in `~/Library/Logs/Harper/llm-server.log`, rotated at 1 MiB.
+
 ## Settings in Harper
 
 Settings > General > "AI check (prototype)":
 
 - **Check with a local language model**: on or off.
+- **Start LM Studio server automatically**: on by default. Starts the default local server
+  before the model warm-up, even if LM Studio's own automatic startup is off.
 - **Endpoint**: `http://localhost:1234/v1/chat/completions` (LM Studio's default). Any server
   with the OpenAI chat completions API works, for example Ollama or llama.cpp's
   `llama-server`. Harper was tested with LM Studio. Ollama was tested with the eval only

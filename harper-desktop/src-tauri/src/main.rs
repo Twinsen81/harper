@@ -61,6 +61,7 @@ pub mod highlighter;
 pub mod highlighter_service;
 pub mod lint_kind_color;
 mod llm_only;
+mod llm_server;
 mod llm_worker;
 mod log_text;
 mod os_broker;
@@ -131,8 +132,8 @@ const LLM_WARM_UP_RETRY_FOR: Duration = Duration::from_secs(90);
 /// PROTOTYPE: the pause between two warm-up attempts.
 const LLM_WARM_UP_RETRY_INTERVAL: Duration = Duration::from_secs(3);
 
-/// PROTOTYPE: sends a short request to the model server when the LLM check is on, so that
-/// the server loads the model before the first real check. The request runs in the
+/// Prepares the local server when automatic startup is on, then sends a short warm-up
+/// when the LLM check is on. The server loads the model before the first real check. This runs in the
 /// background on `runtime` and is sent again while the server cannot be reached (see
 /// [`LLM_WARM_UP_RETRY_FOR`]). A failure is only logged. Returns `None` when the check is off.
 fn warm_up_llm(settings: &LlmSettings, runtime: &Handle) -> Option<tokio::task::JoinHandle<()>> {
@@ -140,13 +141,22 @@ fn warm_up_llm(settings: &LlmSettings, runtime: &Handle) -> Option<tokio::task::
         return None;
     }
 
-    let config = settings.check.clone();
+    let settings = settings.clone();
     Some(runtime.spawn(async move {
+        if let Err(error) = llm_server::ensure(&settings).await {
+            llm_server::log(&format!("automatic server startup failed: {error}"));
+        }
         if let Err(error) = harper_llm::LlmChecker::default()
-            .warm_up_with_retry(&config, LLM_WARM_UP_RETRY_FOR, LLM_WARM_UP_RETRY_INTERVAL)
+            .warm_up_with_retry(
+                &settings.check,
+                LLM_WARM_UP_RETRY_FOR,
+                LLM_WARM_UP_RETRY_INTERVAL,
+            )
             .await
         {
-            eprintln!("failed to warm up the LLM model: {error:#}");
+            llm_server::log(&format!("model warm-up failed: {error:#}"));
+        } else {
+            llm_server::log("model warm-up succeeded");
         }
     }))
 }
