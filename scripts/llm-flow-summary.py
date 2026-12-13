@@ -47,6 +47,7 @@ def summarize(events, app_filter=""):
     changed_jobs = []
     timing_samples = defaultdict(list)
     missing_geometry = []
+    preview_decisions, preview_outcomes = Counter(), Counter()
     for event in events:
         run, stage, data = event.get("run"), event.get("stage"), event.get("data", {})
         stages[stage] += 1
@@ -82,7 +83,13 @@ def summarize(events, app_filter=""):
             field_samples.append(data)
         elif stage == "field_lints" and data.get("lints") and len(data.get("rectangles", [])) < len(data["lints"]):
             missing_geometry.append(data.get("app", "unknown"))
-        elif stage in ("prepare", "interpret", "cache_lookup", "worker_lookup", "write_finished", "write_confirmation"):
+        elif stage == "preview_render_input":
+            preview_decisions[data.get("decision", "unknown")] += 1
+        elif stage == "preview_apply_blocked":
+            preview_outcomes[data.get("reason", "unknown")] += 1
+        elif stage in ("prepare", "interpret", "cache_lookup", "worker_lookup", "write_finished", "write_confirmation", "preview_apply_finished"):
+            if stage == "preview_apply_finished":
+                preview_outcomes[data.get("outcome", "unknown")] += 1
             for name in ("duration_us", "document_us", "lookup_us"):
                 if name in data:
                     timing_samples[f"{stage}.{name}"].append(data[name] / 1000)
@@ -153,6 +160,7 @@ def summarize(events, app_filter=""):
         "request_passes": dict(Counter(r.get("pass", "unknown") for r in selected)),
         "tokens": {name: sum((r.get("usage") or {}).get(name, 0) for r in selected) for name in ("prompt_tokens", "completion_tokens")},
         "rejections_all_apps": dict(rejected), "dropped_records_all_apps": sum(dropped.values()),
+        "preview_all_apps": {"render_pass_decisions": dict(preview_decisions), "apply_outcomes": dict(preview_outcomes)},
         "batches_with_newer_field_text": sum(matches(app) for app in changed_jobs),
         "states_with_missing_geometry": dict(Counter(app for app in missing_geometry if matches(app))),
         "apps": dict(app_stats), "stage_timings_all_apps": {stage: distribution(values) for stage, values in timing_samples.items()},
@@ -185,6 +193,7 @@ def main(argv=None):
     print(f"Batches whose field changed before completion: {report['batches_with_newer_field_text']} (results can still be reused)")
     print(f"Missing geometry states: {report['states_with_missing_geometry']}")
     print(f"Guard rejections (all apps): {report['rejections_all_apps']}; dropped records (all apps): {report['dropped_records_all_apps']}")
+    print(f"Preview attempts (all apps): {report['preview_all_apps']}")
     resources = report["resources_all_apps"]
     print(f"Resources (all apps): {resources['samples']} samples; memory pressure levels {resources['memory_pressure_levels']}; swap peak {resources['swap_peak_bytes'] / 2**30:.2f} GiB")
     for group, periods in resources["groups"].items():

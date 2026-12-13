@@ -43,6 +43,7 @@ impl TextHandler for RoutingTextHandler {
         let write_id = self.log.as_ref().and_then(|log| log.trace("write_started", || {
             let plan = super::edit::plan_edit(snapshot, snapshot, span, suggestion);
             serde_json::json!({"app": target.bundle_id, "pid": target.pid,
+                "preview_apply": crate::preview_diagnostics::current(),
                 "text_id": crate::suggestion_log::text_id(snapshot), "snapshot": snapshot,
                 "span": {"start": span.start, "end": span.end}, "suggestion": suggestion.to_string(),
                 "planned_range_utf16": plan.as_ref().map(|plan| [plan.range.location, plan.range.length]),
@@ -54,6 +55,7 @@ impl TextHandler for RoutingTextHandler {
             .write_text(target, snapshot, span, suggestion);
         if let Some(log) = &self.log {
             log.trace("write_finished", || serde_json::json!({"app": target.bundle_id, "write_id": write_id,
+                "preview_apply": crate::preview_diagnostics::current(),
                 "duration_us": started.elapsed().as_micros(), "success": result.is_ok(),
                 "error": result.as_ref().err().map(ToString::to_string), "completion": "handler_returned",
             }));
@@ -77,6 +79,7 @@ impl TextHandler for RoutingTextHandler {
             log.trace("write_confirmation", || {
                 serde_json::json!({
                     "app": target.bundle_id, "pid": target.pid,
+                "preview_apply": crate::preview_diagnostics::current(),
                     "expected": expected, "observed": observed, "matched": matched,
                     "smart_quotes": matched && expected != observed,
                     "duration_us": elapsed.as_micros(),

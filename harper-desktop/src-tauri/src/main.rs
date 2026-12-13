@@ -65,6 +65,7 @@ mod llm_server;
 mod llm_worker;
 mod log_text;
 mod os_broker;
+mod preview_diagnostics;
 mod proofreading;
 pub mod rect;
 mod suggestion_log;
@@ -784,6 +785,10 @@ pub fn run_highlighter(has_parent: bool) {
     // PROTOTYPE: the popup actions for the suggestion log.
     let report_action = move |action: &UserAction| {
         if action_log.is_enabled() {
+            if let UserAction::Diagnostic { stage, data } = action {
+                action_log.trace(stage, || data.clone());
+                return;
+            }
             let events = action_tracker.borrow_mut().action(action, Instant::now());
             action_log.write(events);
         }

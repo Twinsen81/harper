@@ -119,6 +119,7 @@ struct FixAllSession {
 /// PROTOTYPE: the "Fix all" preview of `edits` in the text field with the text `source_text`.
 /// A click on the preview text writes exactly `edits`; `sentences` shows them.
 struct FixAllPreview {
+    trace: crate::preview_diagnostics::PreviewTrace,
     source_text: String,
     edits: Vec<LineEdit>,
     sentences: Vec<Vec<PreviewPart>>,
@@ -182,6 +183,63 @@ impl RenderState {
             .is_some_and(|hooks| (hooks.is_active)())
     }
 
+    /// Text-free routing diagnostics also reach the highlighter log when suggestion logging
+    /// is off. Detailed flow records use the existing local suggestion-log setting.
+    fn emit_preview(&mut self, stage: &'static str, data: serde_json::Value) {
+        eprintln!("Preview: {stage} {data}");
+        (self.report_action)(&UserAction::Diagnostic { stage, data });
+    }
+
+    fn trace_preview(&mut self, stage: &'static str, extra: serde_json::Value) {
+        let Some(preview) = &self.fix_all_preview else {
+            return;
+        };
+        let mut data = serde_json::json!({
+            "preview_id": preview.trace.id,
+            "input_id": preview.trace.last_input,
+            "age_ms": preview.trace.opened.elapsed().as_millis(),
+            "text_id": crate::suggestion_log::text_id(&preview.source_text),
+            "checking": preview.checking,
+            "line_edits": preview.edits.len(),
+            "sentences": preview.sentences.len(),
+            "proofreading": preview.proofreading.is_some(),
+            "anchor_index": self.highlighted_lint,
+            "writer_available": self.lints().iter().any(|lint|
+                lint.source_text == preview.source_text && lint.fix_all_writer().is_some()),
+            "popup_rect": self.rendered_popup.map(|layout| crate::preview_diagnostics::rect(layout.list)),
+        });
+        if let Some(extra) = extra.as_object() {
+            data.as_object_mut().unwrap().extend(extra.clone());
+        }
+        self.emit_preview(stage, data);
+    }
+
+    /// Records both native-overlay and passive-monitor button events, before hit-testing can
+    /// close or replace the preview. Button releases retain the most recent press id.
+    pub fn record_preview_input(
+        &mut self,
+        source: &'static str,
+        pressed: bool,
+        position: Option<egui::Pos2>,
+        details: serde_json::Value,
+    ) {
+        let Some(preview) = &mut self.fix_all_preview else {
+            return;
+        };
+        if pressed {
+            preview.trace.press();
+        }
+        self.trace_preview(
+            "preview_input",
+            serde_json::json!({
+                "source": source, "pressed": pressed,
+                "position": position.map(|pos| [pos.x, pos.y]),
+                "hit_target": position.map(|pos| format!("{:?}", self.hit_target_at_pos(pos))),
+                "routing": details,
+            }),
+        );
+    }
+
     /// Saves successful accessibility reads while retaining the previous lints after a failed read.
     ///
     /// Preserves the tip through geometry-only refreshes, but closes the popup if its index no
@@ -197,11 +255,18 @@ impl RenderState {
             self.invalidate_popup_bounds();
         }
         let popup_before = (self.highlighted_lint, self.shown_suggestion);
-        if let Some(preview) = self.fix_all_preview.take_if(|preview| {
+        let preview_stale = self.fix_all_preview.as_ref().is_some_and(|preview| {
             !lints
                 .iter()
                 .any(|lint| lint.source_text == preview.source_text)
-        }) {
+        });
+        if preview_stale {
+            self.trace_preview(
+                "preview_closed",
+                serde_json::json!({"reason": "source_changed_or_field_unavailable"}),
+            );
+        }
+        if let Some(preview) = self.fix_all_preview.take_if(|_| preview_stale) {
             eprintln!("Fix all: the text changed, the preview is closed");
             (self.report_action)(&UserAction::FixAll {
                 source_text: preview.source_text,
@@ -384,6 +449,7 @@ impl RenderState {
             result: FixAllResult::PreviewShown(first.edits.clone()),
         });
         self.fix_all_preview = Some(FixAllPreview {
+            trace: Default::default(),
             sentences: preview(&source_text, &first.edits),
             source_text,
             edits: first.edits,
@@ -392,6 +458,7 @@ impl RenderState {
             actions: Some(actions),
             proofreading: None,
         });
+        self.trace_preview("preview_opened", serde_json::json!({}));
         self.invalidate_popup_bounds();
     }
 
@@ -408,6 +475,7 @@ impl RenderState {
             return;
         }
         self.fix_all_preview = Some(FixAllPreview {
+            trace: Default::default(),
             sentences: preview(&lint.source_text, &edits),
             source_text: lint.source_text.clone(),
             edits,
@@ -416,6 +484,7 @@ impl RenderState {
             actions: None,
             proofreading: Some(lint.lint.clone()),
         });
+        self.trace_preview("preview_opened", serde_json::json!({}));
         self.invalidate_popup_bounds();
     }
 
@@ -438,6 +507,7 @@ impl RenderState {
         preview.sentences = crate::fix_all::preview(&preview.source_text, &update.edits);
         preview.edits = update.edits;
         preview.checking = update.checking;
+        self.trace_preview("preview_updated", serde_json::json!({}));
         self.invalidate_popup_bounds();
         true
     }
@@ -492,6 +562,7 @@ impl RenderState {
                 result: FixAllResult::PreviewShown(edits.clone()),
             });
             self.fix_all_preview = Some(FixAllPreview {
+                trace: Default::default(),
                 sentences: preview(&source_text, &edits),
                 source_text,
                 edits,
@@ -500,6 +571,7 @@ impl RenderState {
                 actions: None,
                 proofreading: None,
             });
+            self.trace_preview("preview_opened", serde_json::json!({}));
             self.invalidate_popup_bounds();
             return true;
         };
@@ -517,11 +589,31 @@ impl RenderState {
     /// PROTOTYPE: writes the edits of the "Fix all" preview into the text field and closes the
     /// popup. Nothing is written when no lint of the latest read has the text of the preview.
     fn apply_fix_all_preview(&mut self) {
+        let Some(preview) = &self.fix_all_preview else {
+            self.emit_preview(
+                "preview_apply_blocked",
+                serde_json::json!({"reason": "no_preview"}),
+            );
+            return;
+        };
+        let context = crate::preview_diagnostics::PreviewApply {
+            preview_id: preview.trace.id,
+            input_id: preview.trace.last_input,
+            apply_id: fastrand::u64(..),
+        };
+        self.trace_preview(
+            "preview_apply_requested",
+            serde_json::json!({"apply_id": context.apply_id}),
+        );
         if self
             .fix_all_preview
             .as_ref()
             .is_some_and(|preview| preview.checking > 0)
         {
+            self.trace_preview(
+                "preview_apply_blocked",
+                serde_json::json!({"apply_id": context.apply_id, "reason": "waiting_for_llm"}),
+            );
             return;
         }
         let Some(FixAllPreview {
@@ -539,28 +631,41 @@ impl RenderState {
             .iter()
             .find(|lint| lint.source_text == source_text)
             .and_then(ActionableLint::fix_all_writer);
-        let result = match writer {
+        let started = Instant::now();
+        let write_result = match writer {
             Some(writer) => {
                 eprintln!("Fix all: writing {} edits", edits.len());
-                match writer(&edits) {
-                    Ok(()) => {
-                        if let Some(lint) = proofreading
-                            && let Some(suggestion) = lint.suggestions.first().cloned()
-                        {
-                            (self.report_action)(&UserAction::Applied {
-                                rule_name: harper_llm::PROOFREADING_ORIGIN_TAG.to_owned(),
-                                lint,
-                                source_text,
-                                suggestion,
-                            });
-                            self.close_popup();
-                            return;
-                        }
-                        FixAllResult::Written(edits)
-                    }
-                    Err(error) => FixAllResult::WriteFailed { edits, error },
-                }
+                Some(crate::preview_diagnostics::with_apply(context, || {
+                    writer(&edits)
+                }))
             }
+            None => None,
+        };
+        self.emit_preview("preview_apply_finished", serde_json::json!({
+            "preview_id": context.preview_id, "input_id": context.input_id, "apply_id": context.apply_id,
+            "duration_us": started.elapsed().as_micros(), "line_edits": edits.len(),
+            "outcome": match &write_result { Some(Ok(())) => "written", Some(Err(_)) => "write_failed", None => "no_current_writer" },
+            "error": write_result.as_ref().and_then(|result| result.as_ref().err()),
+        }));
+        let result = match write_result {
+            Some(result) => match result {
+                Ok(()) => {
+                    if let Some(lint) = proofreading
+                        && let Some(suggestion) = lint.suggestions.first().cloned()
+                    {
+                        (self.report_action)(&UserAction::Applied {
+                            rule_name: harper_llm::PROOFREADING_ORIGIN_TAG.to_owned(),
+                            lint,
+                            source_text,
+                            suggestion,
+                        });
+                        self.close_popup();
+                        return;
+                    }
+                    FixAllResult::Written(edits)
+                }
+                Err(error) => FixAllResult::WriteFailed { edits, error },
+            },
             None => {
                 eprintln!("Fix all: the text changed, nothing is written");
                 FixAllResult::TextChanged
@@ -576,6 +681,10 @@ impl RenderState {
 
     /// PROTOTYPE: closes the "Fix all" preview, if one is open, without writing.
     fn cancel_fix_all_preview(&mut self) {
+        self.trace_preview(
+            "preview_closed",
+            serde_json::json!({"reason": "popup_closed_or_replaced"}),
+        );
         if let Some(preview) = self.fix_all_preview.take() {
             if preview.proofreading.is_some() {
                 return;
@@ -702,6 +811,9 @@ impl RenderState {
 
     /// Invalidates native hit regions before changed geometry is painted.
     pub fn invalidate_popup_bounds(&mut self) {
+        if self.rendered_popup.is_some() {
+            self.trace_preview("preview_bounds_invalidated", serde_json::json!({}));
+        }
         self.rendered_popup = None;
     }
 
@@ -814,7 +926,7 @@ impl RenderState {
         );
 
         let first_frame = self.rendered_popup.is_none();
-        let (action, drawn) = render_fix_all_preview(ui, rect, &layout);
+        let (action, drawn, hit) = render_fix_all_preview(ui, rect, &layout);
         self.rendered_popup = Some(PopupLayout {
             list: drawn.translate(window_rect.min.to_vec2()),
             flyout: egui::Rect::NOTHING,
@@ -822,7 +934,56 @@ impl RenderState {
         if first_frame {
             ui.ctx().request_discard("the Fix all preview appeared");
         }
-        if ui.ctx().will_discard() {
+        let discarded = ui.ctx().will_discard();
+        // Egui may replay the same input during a discarded sizing pass. Keep the physical
+        // press ids until the final pass, and log each pass's decision rather than guessing
+        // that a native click became a UI action.
+        let events: Vec<_> = ui.input(|input| {
+            input
+                .events
+                .iter()
+                .filter_map(|event| {
+                    if let egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        ..
+                    } = event
+                    {
+                        Some(
+                            serde_json::json!({"position": [pos.x, pos.y], "pressed": pressed,
+                    "in_sentences": hit.rect.intersect(hit.clip_rect).contains(*pos)}),
+                        )
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        });
+        if !events.is_empty() || action.is_some() {
+            let inputs = self.fix_all_preview.as_mut().map(|preview| {
+                if discarded {
+                    preview.trace.pending_inputs.clone()
+                } else {
+                    std::mem::take(&mut preview.trace.pending_inputs)
+                }
+            });
+            self.trace_preview("preview_render_input", serde_json::json!({
+                "events": events, "input_ids": inputs,
+                "window_rect": crate::preview_diagnostics::rect(window_rect),
+                "sentence_rect": crate::preview_diagnostics::rect(hit.rect),
+                "clip_rect": crate::preview_diagnostics::rect(hit.clip_rect),
+                "enabled": hit.enabled, "hovered": hit.hovered,
+                "contains_pointer": hit.contains_pointer, "pointer_down_on": hit.pointer_down_on,
+                "response_clicked": hit.clicked, "candidate_action": action.map(|action| format!("{action:?}")),
+                "first_frame": first_frame, "discarded": discarded,
+                "decision": if discarded { "frame_discarded" }
+                    else if action.is_some() { "dispatch_action" }
+                    else if !hit.enabled { "waiting_for_llm_or_no_changes" }
+                    else { "no_action" },
+            }));
+        }
+        if discarded {
             return;
         }
 
@@ -835,6 +996,10 @@ impl RenderState {
 
     /// PROTOTYPE: runs the button `action` of the preview of the lint at `index`.
     fn run_preview_action(&mut self, index: usize, action: PreviewAction) {
+        self.trace_preview(
+            "preview_action",
+            serde_json::json!({"action": format!("{action:?}")}),
+        );
         match action {
             PreviewAction::Apply => {
                 eprintln!("Popup: apply the Fix all preview");
@@ -1623,6 +1788,189 @@ mod tests {
         card.left_top() + egui::vec2(60.0, 1.0)
     }
 
+    type PreviewEvents = Rc<RefCell<Vec<(&'static str, serde_json::Value)>>>;
+
+    fn capture_preview_diagnostics(state: &mut RenderState) -> PreviewEvents {
+        let events = PreviewEvents::default();
+        let captured = events.clone();
+        state.report_action = Box::new(move |action| {
+            if let UserAction::Diagnostic { stage, data } = action {
+                captured.borrow_mut().push((stage, data.clone()));
+            }
+        });
+        events
+    }
+
+    fn traced_click(state: &mut RenderState, context: &egui::Context, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            state.record_preview_input(
+                "native_overlay",
+                pressed,
+                Some(pos),
+                serde_json::json!({"egui_consumed": true}),
+            );
+            paint_frame(state, context, 0, click_events(pos, pressed));
+        }
+    }
+
+    #[test]
+    fn preview_click_diagnostics_link_input_dispatch_and_native_writer() {
+        let context = egui::Context::default();
+        let writes = Writes::default();
+        let mut state = painted_preview(&context, &writes);
+        let writer_context = Rc::new(RefCell::new(None));
+        let captured = writer_context.clone();
+        state.last_lints = Some(vec![
+            lint_in(100.0, "teh word", &writes).with_fix_all_writer(Rc::new(move |_| {
+                *captured.borrow_mut() = crate::preview_diagnostics::current();
+                Ok(())
+            })),
+        ]);
+        let events = capture_preview_diagnostics(&mut state);
+        let pos = previewed_text(state.popup_layout().unwrap().list);
+        traced_click(&mut state, &context, pos);
+
+        let events = events.borrow();
+        let press = &events
+            .iter()
+            .find(|(stage, data)| *stage == "preview_input" && data["pressed"] == true)
+            .unwrap()
+            .1;
+        let release = &events
+            .iter()
+            .find(|(stage, data)| *stage == "preview_input" && data["pressed"] == false)
+            .unwrap()
+            .1;
+        let requested = &events
+            .iter()
+            .find(|(stage, _)| *stage == "preview_apply_requested")
+            .unwrap()
+            .1;
+        let finished = &events
+            .iter()
+            .find(|(stage, _)| *stage == "preview_apply_finished")
+            .unwrap()
+            .1;
+        assert_eq!(press["input_id"], release["input_id"]);
+        assert_eq!(press["input_id"], requested["input_id"]);
+        assert_eq!(press["preview_id"], requested["preview_id"]);
+        assert_eq!(requested["apply_id"], finished["apply_id"]);
+        assert_eq!(finished["outcome"], "written");
+        assert_eq!(
+            finished["apply_id"].as_u64(),
+            writer_context.borrow().map(|value| value.apply_id)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|(stage, data)| *stage == "preview_render_input"
+                    && data["candidate_action"] == "Apply"
+                    && data["discarded"] == false)
+        );
+        assert!(crate::preview_diagnostics::current().is_none());
+    }
+
+    #[test]
+    fn preview_click_while_checking_is_logged_without_a_write() {
+        let context = egui::Context::default();
+        let writes = Writes::default();
+        let mut state = painted_preview(&context, &writes);
+        let actions = popup_actions(&state.lints()[0].lint, "teh word");
+        let preview = state.fix_all_preview.as_mut().unwrap();
+        preview.actions = Some(actions);
+        preview.checking = 1;
+        state.invalidate_popup_bounds();
+        for _ in 0..3 {
+            paint_frame(&mut state, &context, 0, Vec::new());
+        }
+        let events = capture_preview_diagnostics(&mut state);
+        let pos = previewed_text(state.popup_layout().unwrap().list);
+        traced_click(&mut state, &context, pos);
+
+        assert!(writes.borrow().is_empty());
+        assert!(events.borrow().iter().any(|(stage, data)| {
+            *stage == "preview_render_input"
+                && data["enabled"] == false
+                && data["checking"] == 1
+                && data["events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event["in_sentences"] == true && event["pressed"] == false)
+        }));
+        // The defensive action guard must also explain a blocked programmatic dispatch.
+        state.apply_fix_all_preview();
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|(stage, data)| *stage == "preview_apply_blocked"
+                    && data["reason"] == "waiting_for_llm")
+        );
+    }
+
+    #[test]
+    fn discarded_preview_input_is_logged_instead_of_silently_disappearing() {
+        let context = egui::Context::default();
+        let writes = Writes::default();
+        let mut state = painted_preview(&context, &writes);
+        let pos = previewed_text(state.popup_layout().unwrap().list);
+        let events = capture_preview_diagnostics(&mut state);
+        state.invalidate_popup_bounds();
+        state.record_preview_input("native_overlay", true, Some(pos), serde_json::json!({}));
+        let mut input = click_events(pos, true);
+        input.extend(click_events(pos, false));
+        paint_frame(&mut state, &context, 0, input);
+
+        assert!(writes.borrow().is_empty());
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|(stage, data)| *stage == "preview_render_input" && data["discarded"] == true)
+        );
+        assert!(
+            !events
+                .borrow()
+                .iter()
+                .any(|(stage, _)| *stage == "preview_apply_finished")
+        );
+    }
+
+    #[test]
+    fn preview_write_failure_has_a_correlated_outcome() {
+        let context = egui::Context::default();
+        let writes = Writes::default();
+        let mut state = painted_preview(&context, &writes);
+        state.last_lints = Some(vec![
+            lint_in(100.0, "teh word", &writes)
+                .with_fix_all_writer(Rc::new(|_| Err("selection did not match".to_owned()))),
+        ]);
+        let events = capture_preview_diagnostics(&mut state);
+        let pos = previewed_text(state.popup_layout().unwrap().list);
+        traced_click(&mut state, &context, pos);
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .any(|(stage, data)| *stage == "preview_apply_finished"
+                    && data["outcome"] == "write_failed"
+                    && data["error"] == "selection did not match")
+        );
+        assert!(crate::preview_diagnostics::current().is_none());
+    }
+
+    #[test]
+    fn unchanged_preview_frames_do_not_generate_diagnostics() {
+        let context = egui::Context::default();
+        let mut state = painted_preview(&context, &Writes::default());
+        let events = capture_preview_diagnostics(&mut state);
+        for _ in 0..30 {
+            paint_frame(&mut state, &context, 0, Vec::new());
+        }
+        assert!(events.borrow().is_empty());
+    }
+
     #[test]
     fn preview_card_replaces_both_lint_cards() {
         let context = egui::Context::default();
@@ -1758,7 +2106,11 @@ mod tests {
                 let ready = ready.clone();
                 Box::new(move || ready.borrow_mut().take())
             }),
-            Box::new(move |action| reported.borrow_mut().push(action.clone())),
+            Box::new(move |action| {
+                if !matches!(action, UserAction::Diagnostic { .. }) {
+                    reported.borrow_mut().push(action.clone());
+                }
+            }),
         )
     }
 
@@ -2000,7 +2352,11 @@ mod tests {
             Box::new(|_| {}),
             Box::new(|| {}),
             Box::new(|_, _| Box::new(|| None)),
-            Box::new(move |action| reported.borrow_mut().push(action.clone())),
+            Box::new(move |action| {
+                if !matches!(action, UserAction::Diagnostic { .. }) {
+                    reported.borrow_mut().push(action.clone());
+                }
+            }),
         )
         .with_llm_only(LlmOnlyHooks {
             is_active: Box::new(move || active),

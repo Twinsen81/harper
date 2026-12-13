@@ -84,6 +84,10 @@ pub struct Observation<'a> {
 /// the lint was found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UserAction {
+    Diagnostic {
+        stage: &'static str,
+        data: serde_json::Value,
+    },
     Applied {
         rule_name: String,
         lint: Lint,
@@ -177,6 +181,7 @@ impl Tracker {
 
     fn action_events(&mut self, action: &UserAction, now: Instant) -> Vec<Event> {
         match action {
+            UserAction::Diagnostic { .. } => Vec::new(),
             UserAction::Applied {
                 rule_name,
                 lint,

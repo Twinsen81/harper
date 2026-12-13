@@ -16,6 +16,19 @@ def event(stage, data, seq=1, run="run-a"):
 
 
 class FlowSummaryTests(unittest.TestCase):
+    def test_preview_attempts_include_disabled_clicks_and_write_failures(self):
+        report = FLOW.summarize([
+            event("preview_render_input", {"decision": "frame_discarded"}),
+            event("preview_render_input", {"decision": "waiting_for_llm_or_no_changes"}),
+            event("preview_apply_blocked", {"reason": "waiting_for_llm"}),
+            event("preview_apply_finished", {"outcome": "write_failed", "error": "private editor text", "duration_us": 900000}),
+            event("preview_apply_finished", {"outcome": "written", "duration_us": 100000}),
+        ])
+        self.assertEqual(report["preview_all_apps"]["render_pass_decisions"], {"frame_discarded": 1, "waiting_for_llm_or_no_changes": 1})
+        self.assertEqual(report["preview_all_apps"]["apply_outcomes"], {"waiting_for_llm": 1, "write_failed": 1, "written": 1})
+        self.assertEqual(report["stage_timings_all_apps"]["preview_apply_finished.duration_us"]["p50_ms"], 500)
+        self.assertNotIn("private editor text", json.dumps(report))
+
     def test_small_sample_p95_includes_the_slow_request(self):
         self.assertEqual(FLOW.percentile([1, 100], .95), 100)
         self.assertEqual(FLOW.percentile([], .95), 0)

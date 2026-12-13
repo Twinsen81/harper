@@ -40,6 +40,18 @@ pub enum PreviewAction {
     AddToDictionary,
 }
 
+/// The actual sentence hit region and egui's decision, including when applying is disabled.
+/// Captured during painting, but logged only when a pointer button event arrives.
+pub struct PreviewHit {
+    pub rect: egui::Rect,
+    pub clip_rect: egui::Rect,
+    pub enabled: bool,
+    pub hovered: bool,
+    pub contains_pointer: bool,
+    pub pointer_down_on: bool,
+    pub clicked: bool,
+}
+
 /// The measured sentences of a preview. Measure with the painter of the window that draws the
 /// card, before the card is placed, so that the card has its real height in the first frame.
 pub struct PreviewLayout {
@@ -197,7 +209,7 @@ pub fn render_fix_all_preview(
     ui: &mut egui::Ui,
     rect: egui::Rect,
     layout: &PreviewLayout,
-) -> (Option<PreviewAction>, egui::Rect) {
+) -> (Option<PreviewAction>, egui::Rect, PreviewHit) {
     let response = egui::Area::new(egui::Id::new("harper-fix-all-preview"))
         .order(egui::Order::Foreground)
         .fixed_pos(rect.min)
@@ -210,7 +222,7 @@ pub fn render_fix_all_preview(
                     ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
                     ui.set_width(PREVIEW_WIDTH);
 
-                    let apply = render_sentences(
+                    let hit = render_sentences(
                         ui,
                         layout,
                         rect.height() - FIXED_HEIGHT - layout.llm_only_height(),
@@ -223,12 +235,16 @@ pub fn render_fix_all_preview(
                             divider(ui, palette);
                             render_llm_only_actions(ui, palette, content)
                         });
-                    apply.then_some(PreviewAction::Apply).or(llm_only_action)
+                    let action = hit
+                        .clicked
+                        .then_some(PreviewAction::Apply)
+                        .or(llm_only_action);
+                    (action, hit)
                 })
                 .inner
         });
 
-    (response.inner, response.response.rect)
+    (response.inner.0, response.response.rect, response.inner.1)
 }
 
 fn divider(ui: &mut egui::Ui, palette: &PopupPalette) {
@@ -245,10 +261,10 @@ fn divider(ui: &mut egui::Ui, palette: &PopupPalette) {
 
 /// Draws the measured sentences in a scroll area of at most `max_height` points. Returns
 /// whether the user clicked them while they can be applied. A hover marks them.
-fn render_sentences(ui: &mut egui::Ui, layout: &PreviewLayout, max_height: f32) -> bool {
+fn render_sentences(ui: &mut egui::Ui, layout: &PreviewLayout, max_height: f32) -> PreviewHit {
     let can_apply = layout.can_apply() && !layout.sentences.is_empty();
     ui.add_space(PADDING);
-    let clicked = egui::ScrollArea::vertical()
+    let hit = egui::ScrollArea::vertical()
         .id_salt("harper-fix-all-preview-sentences")
         .max_height(max_height.max(0.0))
         .show(ui, |ui| {
@@ -277,7 +293,15 @@ fn render_sentences(ui: &mut egui::Ui, layout: &PreviewLayout, max_height: f32) 
                 );
                 top += galley.size().y + SENTENCE_GAP;
             }
-            can_apply && response.clicked()
+            PreviewHit {
+                rect,
+                clip_rect: ui.clip_rect(),
+                enabled: can_apply,
+                hovered: response.hovered(),
+                contains_pointer: response.contains_pointer(),
+                pointer_down_on: response.is_pointer_button_down_on(),
+                clicked: can_apply && response.clicked(),
+            }
         })
         .inner;
     // PROTOTYPE: the LLM-only mode shows how many sentences the LLM still checks.
@@ -298,7 +322,7 @@ fn render_sentences(ui: &mut egui::Ui, layout: &PreviewLayout, max_height: f32) 
         );
     }
     ui.add_space(PADDING);
-    clicked
+    hit
 }
 
 /// PROTOTYPE: draws "Fix only" and "Add to dict" side by side at the left end of

@@ -311,7 +311,8 @@ impl Window {
         Ok(())
     }
 
-    pub fn handle_event(&mut self, event: &WindowEvent) {
+    /// Returns whether egui consumed the native event, for input-routing diagnostics.
+    pub fn handle_event(&mut self, event: &WindowEvent) -> bool {
         let response = self.egui_state.on_window_event(&self.inner, event);
 
         // RedrawRequested is already being serviced. Egui marks it as repaint-worthy too;
@@ -328,6 +329,7 @@ impl Window {
                 .on_window_resized(self.viewport_id, width, height);
             self.inner.request_redraw();
         }
+        response.consumed
     }
 
     /// The window's bounds in the screen coordinates that lints and the cursor use.

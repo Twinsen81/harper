@@ -22,7 +22,7 @@ use super::underline_clicks::{
     ClickEffect, OverlayPress, PopupView, UnderlineClicks, overlay_press, takes_mouse,
 };
 use super::window::{OnScreenState, Window};
-use crate::os_broker::{LintText, MouseEvent, OsBroker};
+use crate::os_broker::{LintText, MouseEvent, MouseEventKind, OsBroker};
 use crate::rect::ActionableLint;
 
 const OS_POLL_INTERVAL: Duration = Duration::from_millis(16);
@@ -618,6 +618,15 @@ impl WindowManagerApp {
     /// Applies one mouse event that went to another app: a press closes the popup, and a single
     /// click on an underline opens its popup.
     fn handle_mouse_event(&mut self, event: MouseEvent) {
+        if matches!(
+            event.kind,
+            MouseEventKind::LeftDown | MouseEventKind::LeftUp
+        ) {
+            self.render_state.record_preview_input(
+                "passive_monitor", event.kind == MouseEventKind::LeftDown, Some(event.position),
+                serde_json::json!({"click_count": event.click_count, "control_down": event.control_down}),
+            );
+        }
         let view = PopupView {
             hit: self.render_state.hit_target_at_pos(event.position),
             popup_lint: self.render_state.popup_lint(),
@@ -808,6 +817,8 @@ impl ApplicationHandler for WindowManagerApp {
             Vec::new()
         };
 
+        let mut egui_consumed = None;
+        let mut input_window_rect = None;
         if let Some((index, window)) = self
             .windows
             .iter_mut()
@@ -820,7 +831,17 @@ impl ApplicationHandler for WindowManagerApp {
                     WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
                 )
             {
-                window.handle_event(&event);
+                egui_consumed = Some(window.handle_event(&event));
+            }
+
+            if matches!(
+                &event,
+                WindowEvent::MouseInput {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                input_window_rect = Some(window.screen_rect());
             }
 
             if should_render {
@@ -829,6 +850,26 @@ impl ApplicationHandler for WindowManagerApp {
                 self.repaints
                     .request(window_id, Instant::now(), repaint_delay);
             }
+        }
+
+        if let WindowEvent::MouseInput {
+            state,
+            button: MouseButton::Left,
+            ..
+        } = &event
+        {
+            self.render_state.record_preview_input(
+                "native_overlay",
+                *state == ElementState::Pressed,
+                self.os_broker.cursor_position(),
+                serde_json::json!({
+                    "window": format!("{window_id:?}"),
+                    "window_rect": input_window_rect.map(crate::preview_diagnostics::rect),
+                    "egui_consumed": egui_consumed,
+                    "hidden": self.overlays_hidden, "paused": self.overlays_paused,
+                    "cursor_hittest": self.cursor_hittest_enabled,
+                }),
+            );
         }
 
         if let Some(left_button) = overlay_pressed

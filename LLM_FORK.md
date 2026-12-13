@@ -324,6 +324,27 @@ spaces and line breaks must match. Selection requests retry for up to one second
 still confirm the selected range and text before typing. Only the changed ranges are written.
 An LLM-only preview cannot be applied while it is still checking other sentences.
 
+Preview clicks have a separate trace, including clicks that do not become an action:
+
+- `preview_opened`, `preview_updated` and `preview_closed` describe the preview's lifetime,
+  pending sentence count and close reason. Geometry changes produce `preview_bounds_invalidated`.
+- `preview_input` records each primary-button press and release received by the native overlay
+  or passive mouse monitor, its screen position, hit target and input-routing state.
+- `preview_render_input` records the button events egui received, the sentence and clipping
+  bounds in window coordinates, whether applying was enabled, the candidate action and whether
+  egui discarded that layout pass. A click while sentences are pending cannot apply the preview.
+- `preview_action`, `preview_apply_requested`, `preview_apply_blocked` and
+  `preview_apply_finished` distinguish dispatch, a refused attempt, a missing current writer,
+  a write error and a successful confirmed write. They include the write duration and error.
+
+Follow `preview_id` through the session, `input_id` from press to action, and `apply_id` through
+the write attempt. Native `write_started`, `write_finished` and `write_confirmation` carry
+these three IDs in `preview_apply`; other writes have no preview context. A render pass can
+coalesce or replay input, so it also lists pending physical `input_ids` and raw button events.
+Only input or state changes produce records, not idle frames. These routing records contain
+no draft text and also appear in `~/Library/Logs/Harper/highlighter.log` when suggestion logging
+is off. Full native write details still require the local suggestion log.
+
 The performance summary prints metrics without draft or response text:
 
 ```sh
