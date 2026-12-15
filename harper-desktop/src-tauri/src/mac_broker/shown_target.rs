@@ -2,8 +2,9 @@
 /// one text field on top of another field or app.
 ///
 /// The highlighter keeps the drawn lints when a read returns `None`. That is correct while the
-/// same field is focused and its text cannot be read for a moment (for example while the overlay
-/// has focus, or while a lint has no bounds yet). After a switch to another app or field, the old
+/// same field is focused and its text cannot be read for a moment, for example while the overlay
+/// has focus. Missing range bounds after a successful text read return an empty list. After a
+/// switch to another app or field, the old
 /// lints do not belong to the new target, so a failed read must clear them.
 pub struct ShownTarget<T> {
     /// The target of the last returned lints. `None` when no target was known.

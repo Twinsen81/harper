@@ -336,12 +336,10 @@ impl<'a> RectCollector<'a> {
     pub fn unwrap_rects(self) -> Option<Vec<ActionableLint>> {
         let rects = self.rects.into_inner();
 
-        // A successful read with every lint outside the viewport must clear old overlays.
-        // Only missing geometry or failed reads retain the previous display.
-        if rects.is_empty()
-            && (self.expected_rect_count.get() > self.clipped_rect_count.get()
-                || self.read_failed.get())
-        {
+        // After a successful text read, draw only rectangles verified in this read. Missing
+        // range geometry is common for off-screen text. Retaining earlier rectangles here
+        // would leave underlines at the last visible position while the document scrolls.
+        if rects.is_empty() && self.read_failed.get() {
             None
         } else {
             Some(rects)
@@ -553,9 +551,19 @@ mod tests {
     }
 
     #[test]
-    fn unknown_geometry_still_retains_previous_lints() {
-        assert!(empty_collection(2, 0, false).is_none());
-        assert!(empty_collection(2, 1, false).is_none());
+    fn missing_range_geometry_after_a_successful_read_clears_previous_lints() {
+        assert!(empty_collection(2, 0, false).unwrap().is_empty());
+        assert!(empty_collection(2, 1, false).unwrap().is_empty());
+        // The reported Chrome case: four lints, two clipped and two without bounds. Neither
+        // missing range may resurrect the previous two rectangles for the scrolled-out words.
+        let mut shown = super::super::shown_target::ShownTarget::default();
+        shown.decide(Some(1), Some(vec!["first run", "second run"]));
+        let read = empty_collection(4, 2, false).map(|_| Vec::<&str>::new());
+        assert_eq!(shown.decide(Some(1), read), Some(Vec::new()));
+    }
+
+    #[test]
+    fn failed_text_read_still_retains_previous_lints() {
         assert!(empty_collection(2, 2, true).is_none());
         assert!(empty_collection(0, 0, false).unwrap().is_empty());
     }

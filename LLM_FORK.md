@@ -327,8 +327,10 @@ An LLM-only preview cannot be applied while it is still checking other sentences
 Overlay markers and their mouse hit regions are clipped to the text field's visible frame.
 Chromium reports unclipped text-range positions, even above or below a scrolled editor.
 The highlighter reads the frame once per field read and keeps the original glyph rectangle
-for painting, so an off-screen underline is not moved onto the viewport edge. If all markers
-are outside the frame, the overlay clears them instead of retaining the last positions.
+for painting, so an off-screen underline is not moved onto the viewport edge. A successful
+text read with no current rectangles clears the overlay, including a mix of clipped markers
+and ranges with unavailable geometry. Earlier rectangles must not survive that read. A failed
+text read can still retain the previous display for the same focused field.
 Geometry diagnostics include `visible_bounds` and `clipped_rectangles`; intentionally hidden
 markers do not count as missing geometry in the flow summary.
 
