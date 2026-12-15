@@ -154,6 +154,7 @@ pub struct RectCollector<'a> {
     bundle_id: Arc<str>,
     handler: Arc<dyn TextHandler>,
     expected_rect_count: Cell<usize>,
+    clipped_rect_count: Cell<usize>,
     text_chars: Cell<usize>,
     read_failed: Cell<bool>,
     /// The walk visited a supported text element (also when its text could not be read).
@@ -197,11 +198,22 @@ impl RectCollector<'_> {
         let fix_all_writer = fix_all_writer(&target, &string, &self.handler);
         let bounds_started = Instant::now();
         let bounds = TextRangeBounds::new(element, &string);
+        let clip_rect = organized_lints
+            .values()
+            .any(|lints| !lints.is_empty())
+            .then(|| super::visible_bounds::element_clip_rect(element))
+            .flatten();
 
         for (rule_name, lints) in organized_lints {
             for lint in lints {
                 self.expected_rect_count
                     .set(self.expected_rect_count.get() + 1);
+
+                if clip_rect.is_some_and(|clip| clip.width == 0.0 || clip.height == 0.0) {
+                    self.clipped_rect_count
+                        .set(self.clipped_rect_count.get() + 1);
+                    continue;
+                }
 
                 let rect = if harper_llm::is_proofreading(&lint) {
                     lint.span
@@ -213,6 +225,11 @@ impl RectCollector<'_> {
                     bounds.rect(lint.span.start, lint.span.len())
                 };
                 if let Some(rect) = rect {
+                    if clip_rect.is_some_and(|clip| rect.intersection(clip).is_none()) {
+                        self.clipped_rect_count
+                            .set(self.clipped_rect_count.get() + 1);
+                        continue;
+                    }
                     let target = target.clone();
                     let source_text = string.clone();
                     let suggestion_source_text = string.clone();
@@ -236,6 +253,7 @@ impl RectCollector<'_> {
                                 }
                             },
                         )
+                        .with_clip_rect(clip_rect)
                         .with_fix_all_writer(fix_all_writer.clone()),
                     );
                 }
@@ -259,6 +277,8 @@ impl RectCollector<'_> {
                         direct_rectangles: bounds.direct.get(),
                         fallback_rectangles: bounds.fallback.get(),
                         static_text_nodes: bounds.static_texts.get().map_or(0, Vec::len),
+                        clipped_rectangles: self.clipped_rect_count.get(),
+                        visible_bounds: clip_rect,
                     },
                 });
             } else {
@@ -284,6 +304,7 @@ impl<'a> RectCollector<'a> {
             handler,
             rects: RefCell::new(Vec::new()),
             expected_rect_count: Cell::new(0),
+            clipped_rect_count: Cell::new(0),
             text_chars: Cell::new(0),
             read_failed: Cell::new(false),
             saw_text_element: Cell::new(false),
@@ -300,13 +321,14 @@ impl<'a> RectCollector<'a> {
     /// Logs counts and the root's role, never the text or the suggestions.
     pub fn log_diagnostics(&self, root: &AXUIElement) {
         eprintln!(
-            "Accessibility text for {}: root {}, text element {}, chars {}, lints {}, rectangles {}, read failed {}",
+            "Accessibility text for {}: root {}, text element {}, chars {}, lints {}, rectangles {}, clipped {}, read failed {}",
             self.bundle_id,
             root.role().map(|role| role.to_string()).unwrap_or_default(),
             self.saw_text_element.get(),
             self.text_chars.get(),
             self.expected_rect_count.get(),
             self.rects.borrow().len(),
+            self.clipped_rect_count.get(),
             self.read_failed.get(),
         );
     }
@@ -314,7 +336,12 @@ impl<'a> RectCollector<'a> {
     pub fn unwrap_rects(self) -> Option<Vec<ActionableLint>> {
         let rects = self.rects.into_inner();
 
-        if rects.is_empty() && (self.expected_rect_count.get() > 0 || self.read_failed.get()) {
+        // A successful read with every lint outside the viewport must clear old overlays.
+        // Only missing geometry or failed reads retain the previous display.
+        if rects.is_empty()
+            && (self.expected_rect_count.get() > self.clipped_rect_count.get()
+                || self.read_failed.get())
+        {
             None
         } else {
             Some(rects)
@@ -495,6 +522,43 @@ mod tests {
     use crate::mac_broker::ax_walk::walk_tree_in_scope;
     use crate::rect::Rect;
     use std::time::{Duration, Instant};
+
+    fn empty_collection(
+        expected: usize,
+        clipped: usize,
+        failed: bool,
+    ) -> Option<Vec<ActionableLint>> {
+        let mut lint_text = |_: &str| Default::default();
+        let collector = RectCollector::new(
+            &mut lint_text,
+            1,
+            "test.app".into(),
+            Arc::new(super::super::text_handler::RoutingTextHandler::default()),
+            None,
+        );
+        collector.expected_rect_count.set(expected);
+        collector.clipped_rect_count.set(clipped);
+        collector.read_failed.set(failed);
+        collector.unwrap_rects()
+    }
+
+    #[test]
+    fn all_lints_scrolled_out_is_a_successful_empty_read() {
+        assert!(empty_collection(2, 2, false).unwrap().is_empty());
+        // Empty frames are real successful results and must clear ShownTarget's old lints.
+        let mut shown = super::super::shown_target::ShownTarget::default();
+        shown.decide(Some(1), Some(vec!["old underline"]));
+        let read = empty_collection(2, 2, false).map(|_| Vec::<&str>::new());
+        assert_eq!(shown.decide(Some(1), read), Some(Vec::new()));
+    }
+
+    #[test]
+    fn unknown_geometry_still_retains_previous_lints() {
+        assert!(empty_collection(2, 0, false).is_none());
+        assert!(empty_collection(2, 1, false).is_none());
+        assert!(empty_collection(2, 2, true).is_none());
+        assert!(empty_collection(0, 0, false).unwrap().is_empty());
+    }
 
     #[test]
     fn geometry_after_emoji_uses_utf16_offsets() {

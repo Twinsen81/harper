@@ -249,7 +249,8 @@ impl RenderState {
     ///
     /// Returns whether the display needs repainting. Compare data rather than callbacks: even an
     /// identical display must receive fresh suggestion actions targeting the latest OS element.
-    pub fn set_lints(&mut self, lints: Vec<ActionableLint>) -> bool {
+    pub fn set_lints(&mut self, mut lints: Vec<ActionableLint>) -> bool {
+        lints.retain(|lint| lint.visible_rect().is_some());
         let changed = !same_lint_display(self.lints(), &lints);
         if changed {
             self.invalidate_popup_bounds();
@@ -798,7 +799,11 @@ impl RenderState {
         self.lints()
             .iter()
             .position(|positioned_lint| {
-                rect_bounds(&positioned_lint.rect.with_friendly_padding()).contains(pos)
+                let padded = rect_bounds(&positioned_lint.rect.with_friendly_padding());
+                let hit = positioned_lint
+                    .clip_rect
+                    .map_or(padded, |clip| padded.intersect(rect_bounds(&clip)));
+                hit.contains(pos)
             })
             .map_or(HitTarget::None, |index| {
                 if harper_llm::is_proofreading(&self.lints()[index].lint) {
@@ -920,7 +925,7 @@ impl RenderState {
             );
         }
         let rect = preview_rect(
-            &to_window_space(&self.lints()[index].rect, window_rect),
+            &to_window_space(&self.lints()[index].visible_rect().unwrap(), window_rect),
             egui::Rect::from_min_size(egui::Pos2::ZERO, window_rect.size()),
             &layout,
         );
@@ -1059,12 +1064,15 @@ impl RenderState {
                 &to_window_space(&positioned_lint.rect, window_rect),
                 &positioned_lint.lint,
                 llm_only,
+                positioned_lint
+                    .clip_rect
+                    .map(|clip| rect_bounds(&to_window_space(&clip, window_rect))),
             );
         }
 
         if let Some(index) = self.highlighted_lint
             && let Some(positioned_lint) = self.lints().get(index)
-            && popup_window(screen_rects, &positioned_lint.rect) == Some(window)
+            && popup_window(screen_rects, &positioned_lint.visible_rect().unwrap()) == Some(window)
         {
             if self.fix_all_preview.is_some() {
                 self.render_fix_all_preview(ui, index, window_rect);
@@ -1084,7 +1092,7 @@ impl RenderState {
             self.current_sidebar_position = approach(self.current_sidebar_position, target, dt);
 
             let positioned_lint = &self.lints()[index];
-            let rect = to_window_space(&positioned_lint.rect, window_rect);
+            let rect = to_window_space(&positioned_lint.visible_rect().unwrap(), window_rect);
             let fix_all = self.fix_all_row(index);
             let layout = popup_layout_for_lint(
                 &rect,
@@ -1160,6 +1168,7 @@ fn same_lint_display(old: &[ActionableLint], new: &[ActionableLint]) -> bool {
     old.len() == new.len()
         && old.iter().zip(new).all(|(old, new)| {
             old.rect == new.rect
+                && old.clip_rect == new.clip_rect
                 && old.lint == new.lint
                 && old.rule_name == new.rule_name
                 && old.source_text == new.source_text
@@ -1281,6 +1290,53 @@ mod tests {
     }
 
     #[test]
+    fn scrolled_out_lint_clears_the_popup_and_cannot_intercept_toolbar_clicks() {
+        let viewport = Rect::new(0.0, 150.0, 1000.0, 600.0);
+        let mut state = state(vec![lint_at(100.0)]);
+        state.open_popup(Some(0), || None);
+        assert!(state.has_popup());
+
+        // The text-range coordinates moved into the browser toolbar. They are valid AX
+        // coordinates but outside the clipped editor frame.
+        let mut lint = lint_at(100.0).with_clip_rect(Some(viewport));
+        lint.rect = Rect::new(100.0, 100.0, 40.0, 20.0);
+        assert!(state.set_lints(vec![lint]));
+        assert!(state.lints().is_empty());
+        assert!(!state.has_popup());
+        assert_eq!(
+            state.hit_target_at_pos(egui::pos2(110.0, 119.0)),
+            HitTarget::None
+        );
+
+        // Returning to the same text must restore the marker without another LLM check.
+        let mut lint = lint_at(100.0).with_clip_rect(Some(viewport));
+        lint.rect.y = 160.0;
+        state.set_lints(vec![lint]);
+        assert_eq!(
+            state.hit_target_at_pos(egui::pos2(110.0, 165.0)),
+            HitTarget::Lint(0)
+        );
+    }
+
+    #[test]
+    fn partly_visible_lint_has_no_click_padding_outside_the_editor() {
+        let clip = Rect::new(110.0, 110.0, 20.0, 20.0);
+        let lint = lint_at(100.0).with_clip_rect(Some(clip));
+        let state = state(vec![lint]);
+        assert_eq!(
+            state.hit_target_at_pos(egui::pos2(115.0, 115.0)),
+            HitTarget::Lint(0)
+        );
+        for pos in [
+            egui::pos2(109.0, 115.0),
+            egui::pos2(131.0, 115.0),
+            egui::pos2(115.0, 109.0),
+        ] {
+            assert_eq!(state.hit_target_at_pos(pos), HitTarget::None);
+        }
+    }
+
+    #[test]
     fn identical_lints_do_not_repaint_or_close_popup() {
         let mut state = state(vec![lint_at(100.0)]);
         state.open_popup(Some(0), || Some("Keep this tip"));
@@ -1291,7 +1347,8 @@ mod tests {
 
     #[test]
     fn changed_lint_data_repaints() {
-        let changes: [fn(&mut ActionableLint); 11] = [
+        let changes: [fn(&mut ActionableLint); 12] = [
+            |lint| lint.clip_rect = Some(Rect::new(0.0, 0.0, 200.0, 200.0)),
             |lint| lint.rect.x += 1.0,
             |lint| lint.rect.y += 1.0,
             |lint| lint.rect.width += 1.0,

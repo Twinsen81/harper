@@ -324,6 +324,14 @@ spaces and line breaks must match. Selection requests retry for up to one second
 still confirm the selected range and text before typing. Only the changed ranges are written.
 An LLM-only preview cannot be applied while it is still checking other sentences.
 
+Overlay markers and their mouse hit regions are clipped to the text field's visible frame.
+Chromium reports unclipped text-range positions, even above or below a scrolled editor.
+The highlighter reads the frame once per field read and keeps the original glyph rectangle
+for painting, so an off-screen underline is not moved onto the viewport edge. If all markers
+are outside the frame, the overlay clears them instead of retaining the last positions.
+Geometry diagnostics include `visible_bounds` and `clipped_rectangles`; intentionally hidden
+markers do not count as missing geometry in the flow summary.
+
 Preview clicks have a separate trace, including clicks that do not become an action:
 
 - `preview_opened`, `preview_updated` and `preview_closed` describe the preview's lifetime,

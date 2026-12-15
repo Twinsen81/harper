@@ -16,6 +16,7 @@ mod mouse_monitor;
 mod screenshot;
 mod shown_target;
 mod text_handler;
+mod visible_bounds;
 mod window_stability;
 
 use accessibility::ui_element::AXUIElement;

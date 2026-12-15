@@ -28,6 +28,8 @@ pub struct TextReadMetrics {
     pub direct_rectangles: usize,
     pub fallback_rectangles: usize,
     pub static_text_nodes: usize,
+    pub clipped_rectangles: usize,
+    pub visible_bounds: Option<crate::rect::Rect>,
 }
 
 /// PROTOTYPE: called for each linted text field in each poll.

@@ -9,7 +9,7 @@ use harper_core::linting::{Lint, Suggestion};
 /// element share the writer. Returns the reason when the write failed.
 pub type FixAllWriter = Rc<dyn Fn(&[LineEdit]) -> Result<(), String>>;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -42,6 +42,15 @@ impl Rect {
     pub fn with_friendly_padding(&self) -> Self {
         self.with_padding(2.0)
     }
+
+    /// The visible overlap in screen coordinates. Touching edges have no drawable area.
+    pub fn intersection(self, other: Self) -> Option<Self> {
+        let left = self.x.max(other.x);
+        let top = self.y.max(other.y);
+        let right = (self.x + self.width).min(other.x + other.width);
+        let bottom = (self.y + self.height).min(other.y + other.height);
+        (right > left && bottom > top).then(|| Self::new(left, top, right - left, bottom - top))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -70,6 +79,9 @@ pub struct PositionedLint {
 /// connected without teaching rendering code about Accessibility APIs.
 pub struct ActionableLint {
     pub rect: Rect,
+    /// The editor's visible bounds. Preserve the full text rectangle so clipping cannot move
+    /// an underline from below the viewport onto its bottom edge.
+    pub clip_rect: Option<Rect>,
     pub rule_name: String,
     pub lint: Lint,
     pub source_text: String,
@@ -93,11 +105,24 @@ impl ActionableLint {
     ) -> Self {
         Self {
             rect,
+            clip_rect: None,
             rule_name,
             lint,
             source_text,
             apply_suggestion: Some(Box::new(apply_suggestion)),
             fix_all_writer: None,
+        }
+    }
+
+    pub fn with_clip_rect(mut self, clip_rect: Option<Rect>) -> Self {
+        self.clip_rect = clip_rect;
+        self
+    }
+
+    pub fn visible_rect(&self) -> Option<Rect> {
+        match self.clip_rect {
+            Some(clip) => self.rect.intersection(clip),
+            None => Some(self.rect),
         }
     }
 

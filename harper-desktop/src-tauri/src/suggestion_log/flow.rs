@@ -81,6 +81,7 @@ impl FieldTrace {
         state.text_id.hash(&mut signature);
         observed.rectangles.len().hash(&mut signature);
         observed.metrics.static_text_nodes.hash(&mut signature);
+        observed.metrics.clipped_rectangles.hash(&mut signature);
         for (rule, lints) in observed.lints {
             rule.hash(&mut signature);
             for lint in lints {
@@ -92,7 +93,7 @@ impl FieldTrace {
         if state.lint_state.as_ref() != Some(&signature) {
             log.trace("field_lints", || json!({
                 "app": observed.app, "field": observed.field, "text_id": state.text_id, "lints": observed.lints.iter().flat_map(|(rule, lints)| lints.iter().map(move |lint| json!({"rule": rule, "start": lint.span.start, "end": lint.span.end}))).collect::<Vec<_>>(),
-                "rectangles": observed.rectangles.iter().map(|lint| json!({"start": lint.lint.span.start, "end": lint.lint.span.end, "rect": {"x": lint.rect.x, "y": lint.rect.y, "width": lint.rect.width, "height": lint.rect.height}})).collect::<Vec<_>>(),
+                "rectangles": observed.rectangles.iter().map(|lint| json!({"start": lint.lint.span.start, "end": lint.lint.span.end, "rect": lint.rect, "clip_rect": lint.clip_rect})).collect::<Vec<_>>(),
                 "geometry": observed.metrics,
             }));
             state.lint_state = Some(signature);

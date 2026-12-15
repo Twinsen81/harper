@@ -16,6 +16,13 @@ def event(stage, data, seq=1, run="run-a"):
 
 
 class FlowSummaryTests(unittest.TestCase):
+    def test_scrolled_out_lints_are_not_reported_as_missing_geometry(self):
+        report = FLOW.summarize([
+            event("field_lints", {"app": "com.google.Chrome", "lints": [{}, {}], "rectangles": [], "geometry": {"clipped_rectangles": 2}}),
+            event("field_lints", {"app": "com.linear", "lints": [{}, {}], "rectangles": [], "geometry": {"clipped_rectangles": 1}}),
+        ])
+        self.assertEqual(report["states_with_missing_geometry"], {"com.linear": 1})
+
     def test_preview_attempts_include_disabled_clicks_and_write_failures(self):
         report = FLOW.summarize([
             event("preview_render_input", {"decision": "frame_discarded"}),

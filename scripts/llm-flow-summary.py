@@ -81,7 +81,7 @@ def summarize(events, app_filter=""):
             resource_samples.append(data)
         elif stage == "field_metrics":
             field_samples.append(data)
-        elif stage == "field_lints" and data.get("lints") and len(data.get("rectangles", [])) < len(data["lints"]):
+        elif stage == "field_lints" and data.get("lints") and len(data.get("rectangles", [])) + data.get("geometry", {}).get("clipped_rectangles", 0) < len(data["lints"]):
             missing_geometry.append(data.get("app", "unknown"))
         elif stage == "preview_render_input":
             preview_decisions[data.get("decision", "unknown")] += 1
