@@ -493,6 +493,37 @@ impl WindowManagerApp {
             return Vec::new();
         };
 
+        // An empty snapshot can be transient during wake. With a nonempty snapshot, remove
+        // windows whose display disappeared before selecting popup owners or creating windows.
+        // macOS can move such a window onto a remaining display, overlapping its live overlay:
+        // one context then paints the popup while the other receives every native click.
+        if available.is_empty() {
+            return Vec::new();
+        }
+        let assigned = self
+            .windows
+            .iter()
+            .map(|window| window.monitor().clone())
+            .collect::<Vec<_>>();
+        let retired = obsolete_window_indices(&available, &assigned)
+            .into_iter()
+            .map(|index| self.windows[index].id())
+            .collect::<Vec<_>>();
+        if !retired.is_empty() {
+            self.render_state.dismiss_popup();
+            self.underline_clicks.forget();
+            self.windows
+                .retain(|window| !retired.contains(&window.id()));
+            for id in retired {
+                self.occluded_windows.remove(&id);
+                self.repaints.cancel(id);
+                eprintln!(
+                    "Retired overlay {id:?}: its monitor disappeared or already has an overlay"
+                );
+            }
+            self.request_redraws();
+        }
+
         for window in &self.windows {
             let current = window.current_monitor();
             if must_move_back(current.as_ref(), window.monitor(), &available) {
@@ -817,7 +848,10 @@ impl ApplicationHandler for WindowManagerApp {
             Vec::new()
         };
 
-        let mut egui_consumed = None;
+        let input_cursor = matches!(&event, WindowEvent::MouseInput { .. })
+            .then(|| self.os_broker.cursor_position())
+            .flatten();
+        let mut input_routing = None;
         let mut input_window_rect = None;
         if let Some((index, window)) = self
             .windows
@@ -831,7 +865,7 @@ impl ApplicationHandler for WindowManagerApp {
                     WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
                 )
             {
-                egui_consumed = Some(window.handle_event(&event));
+                input_routing = Some(window.handle_event(&event, input_cursor));
             }
 
             if matches!(
@@ -861,13 +895,19 @@ impl ApplicationHandler for WindowManagerApp {
             self.render_state.record_preview_input(
                 "native_overlay",
                 *state == ElementState::Pressed,
-                self.os_broker.cursor_position(),
+                input_cursor,
                 serde_json::json!({
                     "window": format!("{window_id:?}"),
                     "window_rect": input_window_rect.map(crate::preview_diagnostics::rect),
-                    "egui_consumed": egui_consumed,
+                    "egui_consumed": input_routing.as_ref().map(|routing| routing.consumed),
+                    "adapter": input_routing,
                     "hidden": self.overlays_hidden, "paused": self.overlays_paused,
                     "cursor_hittest": self.cursor_hittest_enabled,
+                    "occluded": self.occluded_windows.contains(&window_id),
+                    "render_allowed": self.can_render_window(window_id),
+                    "windows": self.windows.iter().map(|window| serde_json::json!({
+                        "id": format!("{:?}", window.id()), "rect": crate::preview_diagnostics::rect(window.screen_rect()),
+                    })).collect::<Vec<_>>(),
                 }),
             );
         }
@@ -892,6 +932,18 @@ fn monitors_without_window<M: PartialEq + Clone>(available: &[M], covered: &[M])
         .iter()
         .filter(|monitor| !covered.contains(monitor))
         .cloned()
+        .collect()
+}
+
+/// Windows for absent displays must not stay on another display or take its popup input.
+/// Also retire duplicate assignments, leaving exactly one window per connected monitor.
+fn obsolete_window_indices<M: PartialEq>(available: &[M], assigned: &[M]) -> Vec<usize> {
+    assigned
+        .iter()
+        .enumerate()
+        .filter_map(|(index, monitor)| {
+            (!available.contains(monitor) || assigned[..index].contains(monitor)).then_some(index)
+        })
         .collect()
 }
 
@@ -945,6 +997,30 @@ fn system_theme() -> egui::Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnected_monitor_window_is_retired_before_its_replacement_takes_input() {
+        // Two original displays, followed by a newly connected third display. macOS moves
+        // the absent second display's overlay over a live window; retire that old context.
+        assert_eq!(obsolete_window_indices(&[1, 3], &[1, 2, 3]), vec![1]);
+        assert_eq!(obsolete_window_indices(&[3], &[1, 2, 3]), vec![0, 1]);
+        assert!(obsolete_window_indices(&[1, 2], &[1, 2]).is_empty());
+    }
+
+    #[test]
+    fn reconnecting_a_monitor_creates_one_overlay_instead_of_an_overlapping_old_window() {
+        let assigned = [1, 2];
+        let available = [1, 3];
+        let retired = obsolete_window_indices(&available, &assigned);
+        let kept = assigned
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, monitor)| (!retired.contains(&index)).then_some(monitor))
+            .collect::<Vec<_>>();
+        assert_eq!(kept, vec![1]);
+        assert_eq!(monitors_without_window(&available, &kept), vec![3]);
+        assert_eq!(obsolete_window_indices(&[1, 3], &[1, 3, 3]), vec![2]);
+    }
 
     #[test]
     fn startup_creates_a_window_for_each_monitor() {

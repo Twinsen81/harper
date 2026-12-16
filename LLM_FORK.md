@@ -340,6 +340,9 @@ Preview clicks have a separate trace, including clicks that do not become an act
   pending sentence count and close reason. Geometry changes produce `preview_bounds_invalidated`.
 - `preview_input` records each primary-button press and release received by the native overlay
   or passive mouse monitor, its screen position, hit target and input-routing state.
+  Native records include the adapter's prior pointer state, synchronized position, number
+  of queued egui buttons, render eligibility and every overlay window's bounds. A consumed
+  flag alone does not establish that the adapter queued a button.
 - `preview_render_input` records the button events egui received, the sentence and clipping
   bounds in window coordinates, whether applying was enabled, the candidate action and whether
   egui discarded that layout pass. A click while sentences are pending cannot apply the preview.
@@ -354,6 +357,12 @@ coalesce or replay input, so it also lists pending physical `input_ids` and raw 
 Only input or state changes produce records, not idle frames. These routing records contain
 no draft text and also appear in `~/Library/Logs/Harper/highlighter.log` when suggestion logging
 is off. Full native write details still require the local suggestion log.
+
+Display changes retire windows for disconnected monitors before creating replacement overlays.
+macOS can move an old monitor's window onto a live display; keeping that window can send clicks
+to a different egui context from the one drawing the popup. Each connected monitor keeps one
+overlay. Button events also synchronize the adapter's cursor position before the click, because
+a click-through window may receive buttons without preceding native cursor-motion events.
 
 The performance summary prints metrics without draft or response text:
 

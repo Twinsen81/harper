@@ -311,9 +311,38 @@ impl Window {
         Ok(())
     }
 
-    /// Returns whether egui consumed the native event, for input-routing diagnostics.
-    pub fn handle_event(&mut self, event: &WindowEvent) -> bool {
-        let response = self.egui_state.on_window_event(&self.inner, event);
+    /// Synchronizes button positions even while macOS gives this click-through window no
+    /// cursor-motion events. Reports the actual adapter queue, not only its consumed flag.
+    pub fn handle_event(
+        &mut self,
+        event: &WindowEvent,
+        cursor: Option<egui::Pos2>,
+    ) -> super::pointer_input::Routing {
+        let pointer_known_before = self.egui_state.is_pointer_in_window();
+        let start = self.egui_state.egui_input().events.len();
+        let rect = if cursor.is_some() {
+            self.screen_rect()
+        } else {
+            egui::Rect::NOTHING
+        };
+        let pixels_per_point =
+            egui_winit::pixels_per_point(self.egui_state.egui_ctx(), &self.inner);
+        let (response, synchronized_position) =
+            super::pointer_input::forward(event, cursor, rect, pixels_per_point, |event| {
+                self.egui_state.on_window_event(&self.inner, event)
+            });
+        let primary_buttons_queued = self.egui_state.egui_input().events[start..]
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerButton {
+                        button: egui::PointerButton::Primary,
+                        ..
+                    }
+                )
+            })
+            .count();
 
         // RedrawRequested is already being serviced. Egui marks it as repaint-worthy too;
         // forwarding that response would perpetually submit frames even with no UI changes.
@@ -329,7 +358,12 @@ impl Window {
                 .on_window_resized(self.viewport_id, width, height);
             self.inner.request_redraw();
         }
-        response.consumed
+        super::pointer_input::Routing {
+            consumed: response.consumed,
+            pointer_known_before,
+            synchronized_position,
+            primary_buttons_queued,
+        }
     }
 
     /// The window's bounds in the screen coordinates that lints and the cursor use.

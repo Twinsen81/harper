@@ -1,5 +1,6 @@
 mod error;
 mod fonts;
+mod pointer_input;
 mod render_state;
 mod underline_clicks;
 mod window;
